@@ -26,6 +26,7 @@ from warden_platform.cli.ledger_theme import (
     format_fix_progress,
     format_incident_kind,
     format_incident_state,
+    format_incident_triage_status,
     format_infra_kind,
     format_job_stage,
     format_review_status,
@@ -1848,7 +1849,7 @@ def cmd_infra_bootstrap(
     repo: str | None = typer.Option(None, "--repo", help="Optional `owner/name` repo slug to link for Git-vs-Live drift & PRs."),
     endpoint_url: str | None = typer.Option(None, "--endpoint-url", help="Optional public HTTPS endpoint for TLS/redirect posture checks."),
     health_path: str = typer.Option("/healthz", "--health-path", help="Health check path for --endpoint-url (default /healthz)."),
-    mode: str = typer.Option("auto_contain", "--mode", help="observe | auto_contain"),
+    mode: str = typer.Option("observe", "--mode", help="observe | auto_contain"),
     api_url: str | None = typer.Option(None, "--api-url"),
 ) -> None:
     """Enable workspace-level Live Shield protections (GitHub Apps least-privilege & App Telemetry)."""
@@ -2607,6 +2608,7 @@ def _render_incidents(
     table.add_column("STATE", no_wrap=True)
     table.add_column("KIND", no_wrap=True)
     table.add_column("SEV", no_wrap=True)
+    table.add_column("TRIAGE", no_wrap=True)
     table.add_column("RULE")
     table.add_column("TARGET / REPO")
     table.add_column("TITLE", ratio=3)
@@ -2617,6 +2619,9 @@ def _render_incidents(
             format_incident_state(inc.get("status"), on_dark=True),
             format_incident_kind(inc.get("incident_kind")),
             format_severity_compact(inc.get("severity")),
+            format_incident_triage_status(
+                inc.get("triage_status"), inc.get("root_cause_class"), on_dark=True
+            ),
             str(inc.get("rule_id") or "-"),
             str(inc.get("target_name") or inc.get("repo_slug") or "-"),
             str(inc.get("title") or "-")[:60],
@@ -2675,18 +2680,75 @@ def cmd_incidents_show(
         )
         or "  (none)"
     )
+    raw_sev = str(inc.get("raw_severity") or inc.get("severity") or "")
+    sev_display = (
+        f"{inc['severity']} (raw: {raw_sev})"
+        if raw_sev and raw_sev != inc["severity"]
+        else str(inc["severity"])
+    )
+    triage_block = (
+        f"AI Triage: {inc.get('triage_status') or 'PENDING'} | "
+        f"Root Cause: {inc.get('root_cause_class') or '-'} | "
+        f"Confidence: {inc.get('triage_confidence') or '-'} | "
+        f"Recommended: {inc.get('recommended_action') or '-'}\n"
+    )
+    corr_ids = inc.get("correlated_incident_ids") or []
+    if corr_ids:
+        triage_block += f"Correlated Incidents: {', '.join(str(x)[:10] for x in corr_ids[:8])}\n"
+    triage_detail = ""
+    if inc.get("triage_reasoning"):
+        triage_detail += f"\n[bold]AI Triage Reasoning:[/bold]\n{inc['triage_reasoning']}\n"
+    if inc.get("operator_runbook"):
+        triage_detail += f"\n[bold]Operator Runbook:[/bold]\n{inc['operator_runbook']}\n"
     console.print(
         ledger_panel(
             f"[bold]{inc['title']}[/bold]\n"
-            f"State: {inc['status']} | Kind: {inc['incident_kind']} | Severity: {inc['severity']} | Rule: {inc['rule_id']}\n"
+            f"State: {inc['status']} | Kind: {inc['incident_kind']} | Severity: {sev_display} | Rule: {inc['rule_id']}\n"
+            f"{triage_block}"
             f"Linked Fix: {inc.get('linked_fix_id') or '-'}\n\n"
-            f"{inc.get('summary') or ''}\n\n"
+            f"{inc.get('summary') or ''}\n"
+            f"{triage_detail}\n"
             f"[bold]Containment Actions:[/bold]\n{actions_str}\n\n"
             f"[bold]Evidence:[/bold]\n{json.dumps(inc.get('evidence') or {}, indent=2)[:1500]}",
             title=f"Incident {inc['id'][:12]}",
             subtitle=inc["id"],
         )
     )
+
+
+@incidents_app.command("triage")
+def cmd_incidents_triage(
+    incident_id: str = typer.Argument(..., help="Runtime incident UUID."),
+    sync: bool = typer.Option(False, "--sync", help="Run triage synchronously and print assessment immediately."),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Run agentic triage, cross-signal correlation, and severity calibration on an incident."""
+    client = _get_client(api_url)
+    try:
+        res = client.request(
+            "POST",
+            f"/v1/incidents/{incident_id}/triage",
+            params={"sync": "true"} if sync else None,
+        )
+    except WardenAPIError as exc:
+        _fail(exc)
+    if sync and isinstance(res.get("assessment"), dict):
+        a = res["assessment"]
+        console.print(
+            f"[{EMERALD_DARK}]● Triaged incident {incident_id[:12]}[/{EMERALD_DARK}]: "
+            f"severity={a.get('calibrated_severity')} class={a.get('root_cause_class')} "
+            f"conf={a.get('confidence')} action={a.get('recommended_action')}"
+        )
+        if a.get("reasoning"):
+            console.print(f"  Reasoning: {a['reasoning']}")
+        if a.get("operator_runbook"):
+            console.print(f"  Runbook:\n{a['operator_runbook']}")
+    else:
+        console.print(
+            f"[{EMERALD_DARK}]● AI triage {res.get('status', 'queued')}[/{EMERALD_DARK}] "
+            f"for incident {incident_id[:12]}"
+            + (f" (job {res.get('job_id')})." if res.get("job_id") else ".")
+        )
 
 
 @incidents_app.command("contain")
@@ -2740,12 +2802,17 @@ def cmd_incidents_release(
 @incidents_app.command("remediate")
 def cmd_incidents_remediate(
     incident_id: str = typer.Argument(..., help="Runtime incident UUID."),
+    force: bool = typer.Option(False, "--force", help="Force PR remediation even if triaged as LIVE_DRIFT_ONLY."),
     api_url: str | None = typer.Option(None, "--api-url"),
 ) -> None:
     """Phase 4 closed-loop: hand a live incident off to Stage-2 remediation -> verified hardening PR."""
     client = _get_client(api_url)
     try:
-        res = client.request("POST", f"/v1/incidents/{incident_id}/remediate")
+        res = client.request(
+            "POST",
+            f"/v1/incidents/{incident_id}/remediate",
+            params={"force": "true"} if force else None,
+        )
     except WardenAPIError as exc:
         _fail(exc)
     console.print(

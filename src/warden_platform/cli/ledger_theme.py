@@ -173,6 +173,7 @@ SEVERITY_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
 _JOB_STAGE_LABELS = {
     "CVE_TRIAGE": "CVE triage",
     "REMEDIATION": "Remediation",
+    "INCIDENT_TRIAGE": "Infra triage",
     "INCIDENT_REMEDIATION": "Incident fix",
     "INFRA_PROBE": "Infra probe",
     "REPO_SNAPSHOT": "Snapshot",
@@ -263,6 +264,56 @@ def format_incident_state(status: str | None, *, on_dark: bool = False) -> Text:
     if st == "DISMISSED":
         return Text("— Dismissed", style=muted)
     return Text(st, style=muted)
+
+
+_ROOT_CAUSE_LABELS = {
+    "IAC_DEFECT": "IaC defect",
+    "LIVE_DRIFT_ONLY": "Live drift",
+    "ACTIVE_INTRUSION": "Intrusion",
+    "BENIGN_OPERATIONAL": "Benign ops",
+    "PLATFORM_CONTROL_PLANE": "Control plane",
+    "NEEDS_INVESTIGATION": "Investigate",
+}
+
+
+def format_root_cause_class(root_cause: str | None, *, on_dark: bool = False) -> Text:
+    rc = (root_cause or "").strip().upper()
+    warn_color = OCHRE_DARK if on_dark else OCHRE
+    muted = INV_MUTED if on_dark else INK_MUTED
+    label = _ROOT_CAUSE_LABELS.get(rc, rc.replace("_", " ").title() if rc else "—")
+    if rc == "ACTIVE_INTRUSION":
+        return Text(f"■ {label}", style=f"bold {CLAY}")
+    if rc == "PLATFORM_CONTROL_PLANE":
+        return Text(f"■ {label}", style=f"bold {CLAY}")
+    if rc == "IAC_DEFECT":
+        return Text(f"● {label}", style=f"bold {warn_color}")
+    if rc == "LIVE_DRIFT_ONLY":
+        return Text(f"▲ {label}", style=f"bold {warn_color}")
+    if rc == "BENIGN_OPERATIONAL":
+        return Text(f"○ {label}", style=muted)
+    if rc == "NEEDS_INVESTIGATION":
+        return Text(f"● {label}", style=warn_color)
+    return Text(label, style=muted)
+
+
+def format_incident_triage_status(
+    triage_status: str | None,
+    root_cause: str | None = None,
+    *,
+    on_dark: bool = False,
+) -> Text:
+    st = (triage_status or "PENDING").strip().upper()
+    warn_color = OCHRE_DARK if on_dark else OCHRE
+    muted = INV_MUTED if on_dark else INK_MUTED
+    if st == "TRIAGED" and root_cause:
+        return format_root_cause_class(root_cause, on_dark=on_dark)
+    if st == "RUNNING":
+        return Text("● Triaging…", style=f"bold {warn_color}")
+    if st == "TRIAGED":
+        return Text("✓ Triaged", style=EMERALD_DARK if on_dark else EMERALD)
+    if st == "FAILED":
+        return Text("✗ Triage err", style=f"bold {CLAY}")
+    return Text("○ Untriaged", style=muted)
 
 
 def format_job_stage(job_type: str) -> str:
@@ -476,7 +527,7 @@ def classify_triage_pipeline(
     sev = str(item.get("severity") or "").strip().upper()
 
     if kind == "job":
-        if jt in {"CVE_TRIAGE", "REMEDIATION", "INCIDENT_REMEDIATION"}:
+        if jt in {"CVE_TRIAGE", "REMEDIATION", "INCIDENT_TRIAGE", "INCIDENT_REMEDIATION"}:
             if st == "RUNNING":
                 return (
                     True,

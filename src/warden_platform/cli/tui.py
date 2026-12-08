@@ -43,9 +43,11 @@ from warden_platform.cli.ledger_theme import (
     format_fix_progress,
     format_incident_kind,
     format_incident_state,
+    format_incident_triage_status,
     format_infra_kind,
     format_job_stage,
     format_review_status,
+    format_root_cause_class,
     format_severity_chip,
     format_shield_status,
     format_stack_match,
@@ -389,7 +391,7 @@ class HelpModal(ModalScreen[None]):
             ("1 – 6", "Switch views: 1 Repos · 2 Infra · 3 Advisories · 4 Triage · 5 Fixes · 6 PRs"),
             ("↑ / ↓ / j / k", "Move row cursor and inspect live split detail panes"),
             ("F1  or  ?", "Toggle this keyboard shortcut reference"),
-            ("F2  or  s", "Scan selected repo (1 Repos) OR run live Probe now (2 Infra)"),
+            ("F2  or  s", "Scan repo (1 Repos), Probe target (2 Infra), or AI Triage incident (4 Triage)"),
             ("F3  or  Enter", "Open full-screen detail inspector (reasoning, live evidence, diff)"),
             ("F4  or  a", "Approve verified fix OR Contain active runtime incident (4 Triage)"),
             ("F5  or  o", "Open Pull Request (Fixes) OR Remediate incident → PR (4 Triage)"),
@@ -398,7 +400,7 @@ class HelpModal(ModalScreen[None]):
             ("F8  or  e", "Export SARIF 2.1.0 report for selected repository to local file"),
             ("Click POLICY / p", "Configure Auto-PR rules (1 Repos) OR Containment policy (2 Infra)"),
             ("c   or  +", "Connect GitHub repos (1 Repos) OR Infrastructure target (2 Infra)"),
-            ("b", "Bootstrap default Live Shield suite (K8s, Canary, LB, PG, eBPF) on 2 Infra"),
+            ("b", "Enable workspace Shield telemetry & GitHub App check (observe mode) on 2 Infra"),
             ("g", "Cycle 4 Triage source filter: ALL → LIVE → DRIFT → CODE"),
             ("K   (Shift+K)", "Pause / resume untrusted sandbox execution (fail-closed kill switch)"),
             ("-   or  Del", "Remove selected repo (1 Repos) OR infrastructure target (2 Infra)"),
@@ -2068,9 +2070,17 @@ class ContainIncidentModal(ModalScreen[dict[str, str] | None]):
         card.border_title = "■ Contain Runtime Incident"
         card.border_subtitle = str(self._inc.get("rule_id") or "")
         body = Text()
-        body.append(f"{self._inc.get('title') or '-'}\n\n", style=f"bold {pal.ink}")
+        body.append(f"{self._inc.get('title') or '-'}\n", style=f"bold {pal.ink}")
+        rc = str(self._inc.get("root_cause_class") or "").strip().upper()
+        rec_act = str(self._inc.get("recommended_action") or "").strip()
+        if rc or rec_act:
+            body.append(
+                f"AI Triage: {rc or 'PENDING'} · Recommended: {rec_act or '-'}\n",
+                style=f"bold {pal.ochre}",
+            )
         body.append(
-            "Choose a low-blast-radius, reversible containment action (reversals logged under F6 Release):",
+            "\nChoose a low-blast-radius, reversible containment action (reversals logged under F6 Release).\n"
+            "Note: Sandbox/Rollout actions apply to Warden's control plane; use Alert/Escalate for external customer workloads:",
             style=pal.ink_muted,
         )
         ev = self._inc.get("evidence") or {}
@@ -2078,6 +2088,7 @@ class ContainIncidentModal(ModalScreen[dict[str, str] | None]):
         with card:
             yield Static(body)
             with Horizontal(id="contain-buttons"):
+                yield Button("Alert / Escalate", id="btn-act-quarantine_alert_only", classes="contain-btn")
                 yield Button("Pause Sandbox", id="btn-act-pause_sandbox", classes="contain-btn")
                 yield Button("Rollout Kill Switch", id="btn-act-enable_rollout_kill_switch", classes="contain-btn")
                 if has_sid:
@@ -2563,6 +2574,7 @@ class WardenRemoteTUI(App[None]):
             yield ActionChip("F4", "Approve", "approve_selected", id="chip-approve")
             yield ActionChip("F5", "Open PR", "open_pr_selected", primary=True, id="chip-open-pr")
             yield ActionChip("F6", "Reject", "reject_selected", id="chip-reject")
+            yield ActionChip("F2", "Triage", "scan_selected", id="chip-inc-triage")
             yield ActionChip("F4", "Contain", "approve_selected", id="chip-inc-contain")
             yield ActionChip("F5", "Remediate", "open_pr_selected", primary=True, id="chip-inc-remediate")
             yield ActionChip("F6", "Release", "reject_selected", id="chip-inc-release")
@@ -2593,7 +2605,7 @@ class WardenRemoteTUI(App[None]):
         triage_chips = {"chip-detail", "chip-source", "chip-filter", "chip-help", "chip-quit"}
         rec = self._selected_record() if self._active_tab == "triage" else None
         if rec and rec.get("_kind") == "incident":
-            triage_chips |= {"chip-inc-contain", "chip-inc-remediate", "chip-inc-release"}
+            triage_chips |= {"chip-inc-triage", "chip-inc-contain", "chip-inc-remediate", "chip-inc-release"}
         else:
             triage_chips |= {"chip-approve", "chip-open-pr", "chip-reject"}
 
@@ -3069,6 +3081,7 @@ class WardenRemoteTUI(App[None]):
             return item.get("_kind") == "job" and str(item.get("job_type") or "").upper() not in {
                 "CVE_TRIAGE",
                 "REMEDIATION",
+                "INCIDENT_TRIAGE",
                 "INCIDENT_REMEDIATION",
             }
 
@@ -3347,6 +3360,10 @@ class WardenRemoteTUI(App[None]):
                     inc_kind,
                     item.get("rule_id"),
                     item.get("severity"),
+                    item.get("root_cause_class"),
+                    item.get("triage_status"),
+                    item.get("recommended_action"),
+                    item.get("triage_reasoning"),
                     item.get("target_name"),
                     item.get("repo_slug"),
                     target,
@@ -3360,8 +3377,14 @@ class WardenRemoteTUI(App[None]):
                     fix_cell = _cell_text("■ Contained", 17, style=f"bold {self._pal.clay}")
                 elif item.get("linked_finding_id"):
                     fix_cell = _cell_text("● Remediating", 17, style=self._pal.emerald)
+                elif str(item.get("triage_status") or "").upper() in {"TRIAGED", "RUNNING", "FAILED"}:
+                    fix_cell = format_incident_triage_status(
+                        item.get("triage_status"),
+                        item.get("root_cause_class"),
+                        on_dark=self._dark_mode,
+                    )
                 else:
-                    fix_cell = _cell_text("F5 Remediate → PR", 17, style=self._pal.ochre)
+                    fix_cell = _cell_text("F2 Triage · F5 Fix", 18, style=self._pal.ochre)
                 tbl.add_row(
                     format_incident_state(item.get("status"), on_dark=self._dark_mode),
                     format_incident_kind(inc_kind),
@@ -3980,7 +4003,24 @@ class WardenRemoteTUI(App[None]):
         lt = Text()
         _kv_line(lt, "State", format_incident_state(inc.get("status"), on_dark=dark), pal=pal)
         _kv_line(lt, "Kind", format_incident_kind(inc.get("incident_kind")), pal=pal)
-        _kv_line(lt, "Severity", format_severity_chip(inc.get("severity"), on_dark=dark), pal=pal)
+        sev_txt = format_severity_chip(inc.get("severity"), on_dark=dark)
+        raw_sev = str(inc.get("raw_severity") or "").strip().upper()
+        cal_sev = str(inc.get("severity") or "").strip().upper()
+        if raw_sev and cal_sev and raw_sev != cal_sev:
+            sev_txt = sev_txt + Text(f"  (raw: {raw_sev})", style=pal.ink_muted)
+        _kv_line(lt, "Severity", sev_txt, pal=pal)
+        t_st = str(inc.get("triage_status") or "PENDING").upper()
+        rc_cls = str(inc.get("root_cause_class") or "").upper()
+        t_conf = str(inc.get("triage_confidence") or "").upper()
+        triage_txt = format_incident_triage_status(t_st, rc_cls, on_dark=dark)
+        if t_conf and t_st == "TRIAGED":
+            triage_txt = triage_txt + Text(f"  ({t_conf.lower()} conf)", style=pal.ink_muted)
+        _kv_line(lt, "AI Triage", triage_txt, pal=pal)
+        if inc.get("recommended_action"):
+            _kv_line(lt, "Next Action", str(inc["recommended_action"]).replace("_", " "), pal=pal, value_style=pal.ochre)
+        corr_ids = inc.get("correlated_incident_ids") if isinstance(inc.get("correlated_incident_ids"), list) else []
+        if corr_ids:
+            _kv_line(lt, "Correlated", f"{len(corr_ids)} related open incident(s)", pal=pal, value_style=pal.clay)
         _kv_line(lt, "Rule", str(inc.get("rule_id") or "-"), pal=pal, value_style=f"bold {pal.ink}")
         if inc.get("target_name"):
             _kv_line(lt, "Target", str(inc["target_name"]), pal=pal)
@@ -3994,12 +4034,18 @@ class WardenRemoteTUI(App[None]):
         _kv_line(lt, "Seen", f"first {relative_time(inc.get('first_seen_at'))} · last {relative_time(inc.get('last_seen_at'))}", pal=pal)
         left_body.update(lt)
 
-        right_card.border_title = "■ Evidence & reversible containment"
-        right_card.border_subtitle = str(inc.get("status") or "ACTIVE")
+        right_card.border_title = "■ AI triage, evidence & containment"
+        right_card.border_subtitle = rc_cls or str(inc.get("status") or "ACTIVE")
         rt = Text()
         rt.append(f"{inc.get('title') or '-'}\n", style=f"bold {pal.ink}")
-        if inc.get("summary"):
+        if inc.get("triage_reasoning"):
+            rt.append("\nAI Triage Assessment\n", style=f"bold {pal.ink}")
+            rt.append(f"{str(inc['triage_reasoning'])[:360]}\n", style=pal.ink)
+        elif inc.get("summary"):
             rt.append(f"{str(inc['summary'])[:320]}\n", style=pal.ink_muted)
+        if inc.get("operator_runbook"):
+            rt.append("\nOperator Runbook\n", style=f"bold {pal.emerald}")
+            rt.append(f"{str(inc['operator_runbook'])[:380]}\n", style=pal.ink)
         actions = inc.get("containment_actions") if isinstance(inc.get("containment_actions"), list) else []
         if actions:
             rt.append("\nContainment Receipts\n", style=f"bold {pal.clay}")
@@ -4020,7 +4066,7 @@ class WardenRemoteTUI(App[None]):
                     f"dest={ev.get('dest_ip', '')}:{ev.get('dest_port', '')}\n",
                     style=pal.ink,
                 )
-        rt.append("\nF4 Contain · F5 Remediate → PR · F6 Release/Dismiss", style=pal.ink_muted)
+        rt.append("\nF2 Triage · F4 Contain · F5 Remediate → PR · F6 Release/Dismiss", style=pal.ink_muted)
         right_body.update(rt)
 
     def _render_advisory_details(
@@ -4653,16 +4699,41 @@ class WardenRemoteTUI(App[None]):
         if tab == "triage" and rec.get("_kind") == "incident":
             _kv_line(body, "State", format_incident_state(rec.get("status"), on_dark=dark), pal=pal)
             _kv_line(body, "Kind", format_incident_kind(rec.get("incident_kind")), pal=pal)
-            _kv_line(body, "Severity", format_severity_chip(rec.get("severity"), on_dark=dark), pal=pal)
+            sev_txt = format_severity_chip(rec.get("severity"), on_dark=dark)
+            if rec.get("raw_severity") and rec.get("raw_severity") != rec.get("severity"):
+                sev_txt = sev_txt + Text(f"  (raw: {rec['raw_severity']})", style=pal.ink_muted)
+            _kv_line(body, "Severity", sev_txt, pal=pal)
+            _kv_line(
+                body,
+                "AI Triage",
+                format_incident_triage_status(
+                    rec.get("triage_status"), rec.get("root_cause_class"), on_dark=dark
+                ),
+                pal=pal,
+            )
+            if rec.get("root_cause_class"):
+                _kv_line(body, "Root Cause", format_root_cause_class(rec.get("root_cause_class"), on_dark=dark), pal=pal)
+            if rec.get("triage_confidence"):
+                _kv_line(body, "Confidence", str(rec["triage_confidence"]), pal=pal)
+            if rec.get("recommended_action"):
+                _kv_line(body, "Recommended", str(rec["recommended_action"]).replace("_", " "), pal=pal, value_style=pal.ochre)
             _kv_line(body, "Rule", str(rec.get("rule_id") or "-"), pal=pal, value_style=f"bold {pal.ink}")
             _kv_line(body, "Title", str(rec.get("title") or "-"), pal=pal)
             if rec.get("target_name"):
                 _kv_line(body, "Target", str(rec["target_name"]), pal=pal)
             if rec.get("repo_slug"):
                 _kv_line(body, "Repository", str(rec["repo_slug"]), pal=pal)
+            if rec.get("correlated_incident_ids"):
+                _kv_line(body, "Correlated", ", ".join(str(x)[:10] for x in rec["correlated_incident_ids"][:8]), pal=pal)
+            if rec.get("triage_reasoning"):
+                body.append("\n\nAI Triage Reasoning\n", style=f"bold {pal.ink}")
+                body.append(str(rec["triage_reasoning"]), style=pal.ink)
+            if rec.get("operator_runbook"):
+                body.append("\n\nOperator Runbook\n", style=f"bold {pal.emerald}")
+                body.append(str(rec["operator_runbook"]), style=pal.ink)
             if rec.get("summary"):
                 body.append("\n\nSummary\n", style=f"bold {pal.ink}")
-                body.append(str(rec["summary"]), style=pal.ink)
+                body.append(str(rec["summary"]), style=pal.ink_muted)
             if rec.get("containment_actions"):
                 body.append("\n\nContainment Receipts\n", style=f"bold {pal.clay}")
                 body.append(json.dumps(rec["containment_actions"], indent=2), style=pal.ink_muted)
@@ -4731,6 +4802,13 @@ class WardenRemoteTUI(App[None]):
         return f"Detail · {tab.title()}", str(rec.get("id") or rec.get("pr_number") or ""), body
 
     def action_scan_selected(self) -> None:
+        if self._active_tab == "triage":
+            rec = self._selected_record()
+            if rec and rec.get("_kind") == "incident" and rec.get("id"):
+                inc_id = str(rec["id"])
+                self._set_toast(f"Queuing AI triage & severity calibration for {inc_id[:8]}…")
+                self.run_worker(self._do_triage_incident(inc_id))
+                return
         if self._active_tab == "infra":
             target = self._selected_record()
             if not target or not target.get("id"):
@@ -4746,6 +4824,17 @@ class WardenRemoteTUI(App[None]):
             return
         self._set_toast(f"Queuing scan for {slug}…")
         self.run_worker(self._do_scan(repo_id, slug))
+
+    async def _do_triage_incident(self, incident_id: str) -> None:
+        try:
+            res = await asyncio.to_thread(
+                self.api.request, "POST", f"/v1/incidents/{incident_id}/triage"
+            )
+            st = str(res.get("status") or "queued")
+            self._set_toast(f"● AI triage {st} for incident {incident_id[:8]}")
+            self.action_refresh()
+        except Exception as exc:
+            self._set_toast(f"✗ Incident triage failed: {exc}", error=True)
 
     async def _do_probe_infra(self, target_id: str, tname: str) -> None:
         try:
@@ -4871,7 +4960,14 @@ class WardenRemoteTUI(App[None]):
             )
             self.action_refresh()
         except Exception as exc:
-            self._set_toast(f"✗ Incident remediation failed: {exc}", error=True)
+            msg = str(exc)
+            if "live_drift_only" in msg.lower():
+                self._set_toast(
+                    "▲ Live drift only — Git IaC is already compliant. Press F3 for Operator Runbook.",
+                    error=True,
+                )
+            else:
+                self._set_toast(f"✗ Incident remediation failed: {msg}", error=True)
 
     async def _do_open_pr(self, fix_id: str, *, dry_run: bool) -> None:
         try:
@@ -5017,7 +5113,7 @@ class WardenRemoteTUI(App[None]):
                 self.api.request,
                 "POST",
                 "/v1/infra/bootstrap",
-                json_body={"containment_mode": "auto_contain"},
+                json_body={"containment_mode": "observe"},
             )
             created = res.get("created") or []
             tokens = res.get("sensor_tokens") or {}
