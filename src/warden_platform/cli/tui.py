@@ -1,0 +1,3747 @@
+"""`B · Ledger` (Mineral Editorial v2.0) remote Textual TUI for Frenetic Warden Cloud.
+
+Thin stateless terminal console backed strictly by the Frenetic Warden Control Plane API
+(`api.freneticsecurity.com`). Provides five numbered views — Repos, Advisories, Triage,
+Fixes, and Pull Requests — with live split detail panes, full Stage-1 triage observability,
+and interactive review/rollout actions.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import webbrowser
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+from rich.text import Text
+from textual import events, on
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.screen import ModalScreen
+from textual.theme import Theme
+from textual.timer import Timer
+from textual.widgets import Button, ContentSwitcher, DataTable, Input, Static
+from textual.worker import Worker
+
+from warden_platform.cli.client import WardenAPIClient
+from warden_platform.cli.ledger_theme import (
+    CLAY,
+    DARK_PALETTE,
+    EMERALD_DARK,
+    INV_MUTED,
+    INV_TEXT,
+    LIGHT_PALETTE,
+    SEVERITY_ORDER,
+    LedgerPalette,
+    classify_triage_pipeline,
+    format_advisory_source,
+    format_fix_checklist,
+    format_fix_progress,
+    format_job_stage,
+    format_review_status,
+    format_severity_chip,
+    format_stack_match,
+    format_threat_flags,
+    format_track_label,
+    format_triage_state,
+    format_triage_target,
+    get_palette,
+    relative_time,
+    render_unified_diff,
+)
+
+LEDGER_LIGHT_THEME = Theme(
+    name="frenetic-ledger-light",
+    primary=LIGHT_PALETTE.emerald,
+    secondary=LIGHT_PALETTE.ochre,
+    accent=LIGHT_PALETTE.emerald,
+    foreground=LIGHT_PALETTE.ink,
+    background=LIGHT_PALETTE.canvas,
+    surface=LIGHT_PALETTE.surface,
+    panel=LIGHT_PALETTE.subtle,
+    warning=LIGHT_PALETTE.ochre,
+    error=LIGHT_PALETTE.clay,
+    success=LIGHT_PALETTE.emerald,
+    dark=False,
+    variables=LIGHT_PALETTE.css_variables(),
+)
+
+LEDGER_DARK_THEME = Theme(
+    name="frenetic-ledger-dark",
+    primary=DARK_PALETTE.emerald,
+    secondary=DARK_PALETTE.ochre,
+    accent=DARK_PALETTE.emerald,
+    foreground=DARK_PALETTE.ink,
+    background=DARK_PALETTE.canvas,
+    surface=DARK_PALETTE.surface,
+    panel=DARK_PALETTE.subtle,
+    warning=DARK_PALETTE.ochre,
+    error=DARK_PALETTE.clay,
+    success=DARK_PALETTE.emerald,
+    dark=True,
+    variables=DARK_PALETTE.css_variables(),
+)
+
+_UI_PREFS_PATH = Path.home() / ".config" / "frenetic-warden" / "ui.json"
+_UI_ONLY_FILTER_TOKENS = frozenset({"manual", "pipeline", "in"})
+
+
+def _load_ui_dark_pref() -> bool:
+    try:
+        if _UI_PREFS_PATH.is_file():
+            data = json.loads(_UI_PREFS_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return str(data.get("theme") or "").lower() == "dark"
+    except OSError:
+        pass
+    except ValueError:
+        pass
+    return False
+
+
+def _save_ui_dark_pref(dark: bool) -> None:
+    try:
+        _UI_PREFS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        _UI_PREFS_PATH.write_text(
+            json.dumps({"theme": "dark" if dark else "light"}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+
+_TAB_META: list[tuple[str, str, str]] = [
+    ("repos", "1", "Repos"),
+    ("advisories", "2", "Advisories"),
+    ("triage", "3", "Triage"),
+    ("fixes", "4", "Fixes"),
+    ("prs", "5", "PRs"),
+]
+
+_TAB_TABLE_IDS = {
+    "repos": "#tbl-repos",
+    "advisories": "#tbl-advisories",
+    "triage": "#tbl-triage",
+    "fixes": "#tbl-fixes",
+    "prs": "#tbl-prs",
+}
+
+# Fixed-width column schemas `(key, label, width)` so columns NEVER jump or corrupt across
+# 12s auto-refreshes, filter edits, state transitions, or empty/error states.
+_TABLE_COLUMNS: dict[str, tuple[tuple[str, str, int], ...]] = {
+    "repos": (
+        ("repo", "REPOSITORY", 30),
+        ("branch", "BRANCH", 12),
+        ("auto_pr", "AUTO-PR (CLICK)", 24),
+        ("baseline", "BASELINE", 22),
+        ("updated", "UPDATED", 10),
+    ),
+    "advisories": (
+        ("sev", "SEV", 10),
+        ("stack", "STACK", 18),
+        ("src", "SRC", 15),
+        ("advisory", "ADVISORY", 20),
+        ("package", "PACKAGE", 24),
+        ("fixed", "FIXED / RANGE", 16),
+        ("age", "AGE", 8),
+    ),
+    "triage": (
+        ("state", "STATE / VERDICT", 15),
+        ("stage", "STAGE", 12),
+        ("sev", "SEV", 10),
+        ("repo", "REPOSITORY", 22),
+        ("target", "TARGET / ADVISORY", 26),
+        ("fix", "PIPELINE / FIX", 17),
+        ("age", "AGE", 8),
+    ),
+    "fixes": (
+        ("fix_id", "FIX ID", 10),
+        ("sev", "SEV", 10),
+        ("verification", "VERIFICATION", 13),
+        ("review", "REVIEW", 12),
+        ("resolution", "RESOLUTION", 11),
+        ("repo", "REPOSITORY", 22),
+        ("title", "TITLE", 32),
+    ),
+    "prs": (
+        ("pr_num", "PR #", 8),
+        ("repo", "REPOSITORY", 24),
+        ("branch", "BRANCH", 26),
+        ("status", "STATUS", 10),
+        ("url", "URL", 46),
+    ),
+}
+
+
+def _cell_text(value: Any, max_width: int, *, style: str = "") -> Text:
+    """Return a single-line, markup-safe, cleanly ellipsized Rich Text cell within `max_width`."""
+    cleaned = " ".join(str(value if value is not None else "-").split()) or "-"
+    if len(cleaned) > max_width:
+        cleaned = cleaned[: max(1, max_width - 1)] + "…"
+    return Text(cleaned, style=style, no_wrap=True, overflow="ellipsis")
+
+
+class LedgerDataTable(DataTable):
+    """Cache-safe DataTable immune to Textual 8.x deferred-width stale render caches.
+
+    Upstream `DataTable.clear()` does not clear `_new_rows` or `_updated_cells`, and
+    `_update_dimensions()` expands column widths on idle without invalidating
+    `_cell_render_cache` or bumping `_update_count`, leaving headers and untouched rows
+    stuck at clipped widths if a repaint occurs before `_on_idle`.
+    """
+
+    def clear(self, columns: bool = False):  # type: ignore[override]
+        self._new_rows.clear()
+        self._updated_cells.clear()
+        self._update_count += 1
+        return super().clear(columns=columns)
+
+    def _update_dimensions(self, new_rows: Any) -> None:  # type: ignore[override]
+        prev_widths = {k: col.content_width for k, col in self.columns.items()}
+        super()._update_dimensions(new_rows)
+        new_widths = {k: col.content_width for k, col in self.columns.items()}
+        if new_widths != prev_widths:
+            self._update_count += 1
+            self._clear_caches()
+            self.refresh()
+
+    async def _on_click(self, event: events.Click) -> None:
+        meta = event.style.meta
+        clicked_row = meta.get("row")
+        clicked_col = meta.get("column")
+        if (
+            self.id == "tbl-repos"
+            and isinstance(clicked_row, int)
+            and isinstance(clicked_col, int)
+            and clicked_row >= 0
+            and 0 <= clicked_col < len(self.ordered_columns)
+            and self.ordered_columns[clicked_col].key.value == "auto_pr"
+        ):
+            self.move_cursor(row=clicked_row, animate=False)
+            event.stop()
+            app = self.app
+            if isinstance(app, WardenRemoteTUI):
+                app.open_auto_pr_for_row(clicked_row)
+            return
+        await super()._on_click(event)
+
+
+class NavTab(Static):
+    """Clickable numbered tab inside the obsidian Ledger top bar."""
+
+    def __init__(self, tab_key: str, number: str, label: str, *, id: str) -> None:
+        super().__init__("", id=id, classes="nav-tab")
+        self.tab_key = tab_key
+        self.number = number
+        self.label = label
+        self.count = 0
+        self.is_active = False
+
+    def set_state(
+        self,
+        *,
+        count: int | None = None,
+        active: bool | None = None,
+        dark: bool = False,
+    ) -> None:
+        if count is not None:
+            self.count = count
+        if active is not None:
+            self.is_active = active
+            self.set_class(active, "active")
+        pal = get_palette(dark)
+        t = Text()
+        if self.is_active:
+            t.append(f" {self.number} ", style=f"bold {pal.emerald}")
+            t.append(f"{self.label} ", style=f"bold {pal.ink}")
+            t.append(f"{self.count} ", style=pal.emerald)
+        else:
+            t.append(f" {self.number} ", style=f"bold {pal.topbar_ink}")
+            t.append(f"{self.label} ", style=pal.topbar_muted)
+            t.append(f"{self.count} ", style=pal.ink_faint)
+        self.update(t)
+
+    def on_click(self, event: events.Click) -> None:
+        event.stop()
+        app = self.app
+        if isinstance(app, WardenRemoteTUI):
+            app.switch_tab(self.tab_key)
+
+
+class ActionChip(Static):
+    """Clickable F-key shortcut pill inside the bottom Ledger action bar."""
+
+    def __init__(
+        self,
+        key_label: str,
+        action_label: str,
+        action_name: str,
+        *,
+        primary: bool = False,
+        id: str | None = None,
+    ) -> None:
+        classes = "action-chip primary" if primary else "action-chip"
+        super().__init__("", id=id, classes=classes)
+        self.key_label = key_label
+        self.action_label = action_label
+        self.action_name = action_name
+        self.primary = primary
+        self.refresh_theme(dark=False)
+
+    def refresh_theme(self, *, dark: bool = False) -> None:
+        pal = get_palette(dark)
+        t = Text()
+        if self.primary:
+            t.append(f" {self.key_label} ", style="bold #FFFFFF")
+            t.append(f"{self.action_label} ", style="bold #FFFFFF")
+        else:
+            t.append(f" {self.key_label} ", style=f"bold {pal.ink}")
+            t.append(f"{self.action_label} ", style=pal.ink_muted)
+        self.update(t)
+
+    def on_click(self, event: events.Click) -> None:
+        event.stop()
+        handler = getattr(self.app, f"action_{self.action_name}", None)
+        if callable(handler):
+            handler()
+
+
+class HelpModal(ModalScreen[None]):
+    """Mineral Editorial keyboard shortcut & architecture reference dialog (`F1` / `?`)."""
+
+    BINDINGS = [
+        Binding("escape", "dismiss", "Close", priority=True),
+        Binding("f1", "dismiss", "Close", priority=True),
+        Binding("q", "dismiss", "Close"),
+    ]
+
+    DEFAULT_CSS = """
+    HelpModal {
+        align: center middle;
+        background: rgba(10, 13, 12, 0.62);
+    }
+    #help-dialog {
+        width: 76;
+        height: auto;
+        max-height: 85%;
+        background: $ledger-surface;
+        color: $ledger-ink;
+        border: solid $ledger-border;
+        border-title-color: $ledger-ink;
+        border-title-style: bold;
+        border-title-background: $ledger-surface;
+        border-subtitle-color: $ledger-ink-muted;
+        border-subtitle-background: $ledger-surface;
+        padding: 1 2;
+    }
+    #help-close {
+        margin-top: 1;
+        background: $ledger-btn-inv-bg;
+        color: $ledger-btn-inv-fg;
+        border: none;
+    }
+    """
+
+    def compose(self) -> ComposeResult:
+        box = Vertical(id="help-dialog")
+        box.border_title = "■ Frenetic Warden · Keyboard & Navigation"
+        box.border_subtitle = "Esc to close"
+        pal = get_palette(bool(getattr(self.app, "_dark_mode", False)))
+        with box:
+            yield Static(self._build_help_text(pal))
+            yield Button("Close (Esc)", id="help-close")
+
+    @staticmethod
+    def _build_help_text(pal: LedgerPalette = LIGHT_PALETTE) -> Text:
+        t = Text()
+        rows = [
+            ("1 – 5", "Switch views: 1 Repos · 2 Advisories · 3 Triage · 4 Fixes · 5 PRs"),
+            ("↑ / ↓ / j / k", "Move row cursor and inspect live split detail panes"),
+            ("F1  or  ?", "Toggle this keyboard shortcut reference"),
+            ("F2  or  s", "Queue immediate snapshot + CVE match + Tier-1 scan for selected repo"),
+            ("F3  or  Enter", "Open full-screen detail inspector (full reasoning, verification, diff)"),
+            ("F4  or  a", "Approve selected verified fix (on Triage or Fixes tab)"),
+            ("F5  or  o", "Open Pull Request (or preview dry-run) via Auto-PR GitHub App"),
+            ("F6  or  x", "Reject selected verified fix"),
+            ("F7  or  /", "Toggle live filter bar (Esc clears & closes filter)"),
+            ("F8  or  e", "Export SARIF 2.1.0 report for selected repository to local file"),
+            ("Click AUTO-PR / p", "Set up GitHub Auto-PR and configure rules for a repository"),
+            ("c   or  +", "Connect, add, or restore removed GitHub repositories"),
+            ("-   or  Del", "Remove selected repository from workspace (1 Repos; opts out of sync)"),
+            ("t", "Toggle Mineral Editorial Light / Dark mode (saved automatically)"),
+            ("r", "Refresh all views immediately (Advisories & Triage auto-refresh every 12s)"),
+            ("F10 or  q", "Quit Frenetic Warden Ledger console"),
+        ]
+        for idx, (key, desc) in enumerate(rows):
+            if idx:
+                t.append("\n")
+            t.append(f"{key:<18}", style=f"bold {pal.emerald}")
+            t.append(desc, style=pal.ink)
+        t.append("\n\n")
+        t.append("Workflow: ", style=f"bold {pal.ink}")
+        t.append(
+            "1 Repos (connect & Auto-PR) → 2 Advisories (live global GHSA/OSV feed + stack matches) "
+            "→ 3 Triage (live scans, Stage-1 AFFECTED/NOT_AFFECTED reasoning, repo findings) "
+            "→ 4 Fixes (verified patches) → 5 PRs (Auto-PR Pull Requests).",
+            style=pal.ink_muted,
+        )
+        return t
+
+    @on(Button.Pressed, "#help-close")
+    def _close(self) -> None:
+        self.dismiss(None)
+
+
+class DetailModal(ModalScreen[None]):
+    """Full-screen scrollable Ledger inspector (`F3` / `Enter`)."""
+
+    BINDINGS = [
+        Binding("escape", "dismiss", "Close", priority=True),
+        Binding("f3", "dismiss", "Close", priority=True),
+        Binding("q", "dismiss", "Close"),
+    ]
+
+    DEFAULT_CSS = """
+    DetailModal {
+        align: center middle;
+        background: rgba(10, 13, 12, 0.62);
+    }
+    #detail-modal-card {
+        width: 90%;
+        height: 86%;
+        background: $ledger-surface;
+        color: $ledger-ink;
+        border: solid $ledger-border;
+        border-title-color: $ledger-ink;
+        border-title-style: bold;
+        border-title-background: $ledger-surface;
+        border-subtitle-color: $ledger-ink-muted;
+        border-subtitle-background: $ledger-surface;
+        padding: 1 2;
+    }
+    #detail-modal-scroll {
+        height: 1fr;
+        background: $ledger-surface;
+    }
+    #detail-modal-footer {
+        height: auto;
+        margin-top: 1;
+        align: right middle;
+    }
+    #detail-modal-close {
+        background: $ledger-btn-inv-bg;
+        color: $ledger-btn-inv-fg;
+        border: none;
+    }
+    """
+
+    def __init__(self, title: str, subtitle: str, body: Text) -> None:
+        super().__init__()
+        self._title = title
+        self._subtitle = subtitle
+        self._body = body
+
+    def compose(self) -> ComposeResult:
+        card = Vertical(id="detail-modal-card")
+        card.border_title = f"■ {self._title}"
+        card.border_subtitle = self._subtitle
+        with card:
+            with VerticalScroll(id="detail-modal-scroll"):
+                yield Static(self._body)
+            with Horizontal(id="detail-modal-footer"):
+                yield Button("Close (Esc)", id="detail-modal-close")
+
+    @on(Button.Pressed, "#detail-modal-close")
+    def _close(self) -> None:
+        self.dismiss(None)
+
+
+class ConfirmPRModal(ModalScreen[str | None]):
+    """Safe confirmation modal before pushing an Auto-PR Pull Request (`F5` / `o`)."""
+
+    BINDINGS = [Binding("escape", "cancel", "Cancel", priority=True)]
+
+    DEFAULT_CSS = """
+    ConfirmPRModal {
+        align: center middle;
+        background: rgba(10, 13, 12, 0.62);
+    }
+    #pr-dialog {
+        width: 68;
+        height: auto;
+        background: $ledger-surface;
+        color: $ledger-ink;
+        border: solid $ledger-border;
+        border-title-color: $ledger-ink;
+        border-title-style: bold;
+        border-title-background: $ledger-surface;
+        border-subtitle-color: $ledger-ink-muted;
+        border-subtitle-background: $ledger-surface;
+        padding: 1 2;
+    }
+    #pr-buttons {
+        height: auto;
+        margin-top: 1;
+        align: right middle;
+    }
+    #btn-pr-live {
+        background: #1E6B52;
+        color: #FFFFFF;
+        border: none;
+        margin-right: 1;
+    }
+    #btn-pr-dry {
+        background: $ledger-subtle;
+        color: $ledger-ink;
+        border: solid $ledger-border;
+        margin-right: 1;
+    }
+    #btn-pr-cancel {
+        background: $ledger-surface;
+        color: $ledger-ink-muted;
+        border: solid $ledger-border;
+    }
+    """
+
+    def __init__(self, fix: dict[str, Any], repo_slug: str) -> None:
+        super().__init__()
+        self._fix = fix
+        self._repo_slug = repo_slug
+
+    def compose(self) -> ComposeResult:
+        dark = bool(getattr(self.app, "_dark_mode", False))
+        pal = get_palette(dark)
+        card = Vertical(id="pr-dialog")
+        card.border_title = "■ Open Pull Request"
+        card.border_subtitle = str(self._fix.get("id") or "")[:12]
+        t = Text()
+        t.append("Repository:  ", style=pal.ink_muted)
+        t.append(f"{self._repo_slug}\n", style=f"bold {pal.ink}")
+        t.append("Fix:         ", style=pal.ink_muted)
+        t.append(f"{self._fix.get('title') or '-'}\n", style=pal.ink)
+        t.append("Validation:  ", style=pal.ink_muted)
+        t.append_text(format_fix_progress(self._fix.get("validation_status"), on_dark=dark))
+        t.append("\nReview:      ", style=pal.ink_muted)
+        t.append_text(format_review_status(self._fix.get("review_status"), on_dark=dark))
+        t.append(
+            "\n\nChoose Open PR (Live) to push a Pull Request via the Frenetic Warden Auto-PR App, "
+            "or run a dry-run check first.",
+            style=pal.ink_muted,
+        )
+        with card:
+            yield Static(t)
+            with Horizontal(id="pr-buttons"):
+                yield Button("Open PR (Live)", id="btn-pr-live")
+                yield Button("Dry Run", id="btn-pr-dry")
+                yield Button("Cancel", id="btn-pr-cancel")
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+    @on(Button.Pressed, "#btn-pr-live")
+    def _live(self) -> None:
+        self.dismiss("live")
+
+    @on(Button.Pressed, "#btn-pr-dry")
+    def _dry(self) -> None:
+        self.dismiss("dry_run")
+
+    @on(Button.Pressed, "#btn-pr-cancel")
+    def _cancel(self) -> None:
+        self.dismiss(None)
+
+
+class RepoPolicyModal(ModalScreen[dict[str, Any] | None]):
+    """Guided in-list Auto-PR wizard: Step 1 GitHub Auto-PR setup (if needed) → Step 2 Auto-PR rules."""
+
+    BINDINGS = [Binding("escape", "cancel", "Cancel", priority=True)]
+
+    DEFAULT_CSS = """
+    RepoPolicyModal {
+        align: center middle;
+        background: rgba(10, 13, 12, 0.62);
+    }
+    #policy-dialog {
+        width: 78;
+        height: auto;
+        background: $ledger-surface;
+        color: $ledger-ink;
+        border: solid $ledger-border;
+        border-title-color: $ledger-ink;
+        border-title-style: bold;
+        border-title-background: $ledger-surface;
+        border-subtitle-color: $ledger-ink-muted;
+        border-subtitle-background: $ledger-surface;
+        padding: 1 2;
+    }
+    #step-setup, #step-rules {
+        height: auto;
+    }
+    #setup-url-box {
+        margin-top: 1;
+        padding: 1;
+        background: $ledger-subtle;
+        color: $ledger-ink;
+        border: solid $ledger-line;
+        height: auto;
+    }
+    #setup-status {
+        margin-top: 1;
+        color: $ledger-ochre;
+        height: auto;
+    }
+    #setup-primary-row {
+        height: auto;
+        margin-top: 1;
+    }
+    #btn-setup-browser {
+        background: #1E6B52;
+        color: #FFFFFF;
+        border: none;
+        margin-right: 1;
+    }
+    #btn-setup-continue {
+        background: $ledger-btn-inv-bg;
+        color: $ledger-btn-inv-fg;
+        border: none;
+    }
+    #setup-footer {
+        height: auto;
+        margin-top: 1;
+        align: right middle;
+    }
+    #btn-setup-skip {
+        background: $ledger-subtle;
+        color: $ledger-ink;
+        border: solid $ledger-border;
+        margin-right: 1;
+    }
+    #btn-setup-cancel {
+        background: $ledger-surface;
+        color: $ledger-ink-muted;
+        border: solid $ledger-border;
+    }
+    #rules-status-row {
+        height: auto;
+        align-vertical: middle;
+    }
+    #rules-github-status {
+        width: 1fr;
+    }
+    #btn-rules-back-setup {
+        background: $ledger-subtle;
+        color: $ledger-ink;
+        border: solid $ledger-border;
+    }
+    .policy-section {
+        margin-top: 1;
+        color: $ledger-ink-muted;
+        text-style: bold;
+    }
+    .policy-row {
+        height: auto;
+        margin-top: 0;
+    }
+    .policy-opt {
+        background: $ledger-subtle;
+        color: $ledger-ink;
+        border: solid $ledger-border;
+        margin-right: 1;
+        min-width: 18;
+    }
+    .policy-opt.selected {
+        background: $ledger-btn-inv-bg;
+        color: $ledger-btn-inv-fg;
+        border: solid $ledger-btn-inv-bg;
+        text-style: bold;
+    }
+    #policy-warn {
+        margin-top: 1;
+        color: $ledger-ochre;
+    }
+    #policy-footer {
+        height: auto;
+        margin-top: 1;
+        align: right middle;
+    }
+    #btn-policy-save {
+        background: #1E6B52;
+        color: #FFFFFF;
+        border: none;
+        margin-right: 1;
+    }
+    #btn-policy-cancel {
+        background: $ledger-surface;
+        color: $ledger-ink-muted;
+        border: solid $ledger-border;
+    }
+    """
+
+    def __init__(self, repo: dict[str, Any], *, api: WardenAPIClient | None = None) -> None:
+        super().__init__()
+        self._repo = repo
+        self._api = api
+        self._repo_id: str = str(repo.get("id") or "")
+        self._slug: str = str(repo.get("github_slug") or "-")
+        self._mode: str = str(repo.get("auto_pr_mode") or "observe").lower()
+        if self._mode not in {"observe", "safe_deps", "full"}:
+            self._mode = "observe"
+        self._draft: bool = bool(repo.get("auto_pr_draft", True))
+        self._enabled: bool = bool(repo.get("enabled", True))
+        self._has_auto_pr_app: bool = bool(repo.get("rollout_installation_id"))
+        self._came_from_setup: bool = not self._has_auto_pr_app
+        self._step: str = "rules" if self._has_auto_pr_app else "setup"
+        self._install_url: str = ""
+        self._setup_requested: bool = False
+
+    def compose(self) -> ComposeResult:
+        pal = get_palette(bool(getattr(self.app, "_dark_mode", False)))
+        card = Vertical(id="policy-dialog")
+        card.border_title = "■ Auto-PR Setup · Step 1 of 2" if self._step == "setup" else "■ Auto-PR Rules"
+        card.border_subtitle = self._slug
+
+        setup_intro = Text()
+        setup_intro.append("Connect GitHub Auto-PR for ", style=pal.ink)
+        setup_intro.append(self._slug, style=f"bold {pal.ink}")
+        setup_intro.append(".\n", style=pal.ink)
+        setup_intro.append(
+            "Your read-only Core App handles scanning. Install the separate opt-in Auto-PR GitHub App "
+            "on this repository so Warden can push verified fix branches and open Pull Requests.",
+            style=pal.ink_muted,
+        )
+
+        with card:
+            with Vertical(id="step-setup"):
+                yield Static(setup_intro)
+                yield Static(
+                    Text("Generating signed GitHub Auto-PR setup link…", style=pal.ink_muted),
+                    id="setup-url-box",
+                )
+                with Horizontal(id="setup-primary-row"):
+                    yield Button("Open GitHub Setup in Browser", id="btn-setup-browser", disabled=True)
+                    yield Button("I've Connected It — Continue →", id="btn-setup-continue")
+                yield Static("", id="setup-status")
+                with Horizontal(id="setup-footer"):
+                    yield Button("Configure Rules Anyway →", id="btn-setup-skip")
+                    yield Button("Cancel (Esc)", id="btn-setup-cancel")
+
+            with Vertical(id="step-rules"):
+                with Horizontal(id="rules-status-row"):
+                    yield Static("", id="rules-github-status")
+                    yield Button("← Connect GitHub", id="btn-rules-back-setup")
+                yield Static("Auto-PR mode", classes="policy-section")
+                with Horizontal(classes="policy-row"):
+                    yield Button("Off (observe)", id="btn-mode-observe", classes="policy-opt")
+                    yield Button("Safe deps", id="btn-mode-safe_deps", classes="policy-opt")
+                    yield Button("Full fixes", id="btn-mode-full", classes="policy-opt")
+                yield Static("Pull request state", classes="policy-section")
+                with Horizontal(classes="policy-row"):
+                    yield Button("Draft PRs", id="btn-draft-true", classes="policy-opt")
+                    yield Button("Ready for review", id="btn-draft-false", classes="policy-opt")
+                yield Static("Repository monitoring", classes="policy-section")
+                with Horizontal(classes="policy-row"):
+                    yield Button("Enabled", id="btn-enabled-true", classes="policy-opt")
+                    yield Button("Paused", id="btn-enabled-false", classes="policy-opt")
+                yield Static("", id="policy-warn")
+                with Horizontal(id="policy-footer"):
+                    yield Button("Save Rules", id="btn-policy-save")
+                    yield Button("Cancel (Esc)", id="btn-policy-cancel")
+
+    def on_mount(self) -> None:
+        self._sync_step_visibility()
+        self._sync_buttons()
+        if self._step == "setup":
+            self._ensure_setup_link()
+
+    def _sync_step_visibility(self) -> None:
+        pal = get_palette(bool(getattr(self.app, "_dark_mode", False)))
+        card = self.query_one("#policy-dialog", Vertical)
+        self.query_one("#step-setup", Vertical).display = self._step == "setup"
+        self.query_one("#step-rules", Vertical).display = self._step == "rules"
+        if self._step == "setup":
+            card.border_title = "■ Auto-PR Setup · Step 1 of 2"
+        elif self._came_from_setup:
+            card.border_title = "■ Auto-PR Setup · Step 2 of 2 (Choose Rules)"
+        else:
+            card.border_title = "■ Auto-PR Rules"
+
+        status_line = Text()
+        status_line.append("GitHub Auto-PR:  ", style=pal.ink_muted)
+        if self._has_auto_pr_app:
+            status_line.append("● Connected (ready to open PRs)", style=pal.emerald)
+        else:
+            status_line.append("○ Not connected yet (read-only)", style=pal.ochre)
+        self.query_one("#rules-github-status", Static).update(status_line)
+        self.query_one("#btn-rules-back-setup", Button).display = not self._has_auto_pr_app
+
+    def _ensure_setup_link(self) -> None:
+        if self._setup_requested or self._api is None:
+            if self._api is None:
+                pal = get_palette(bool(getattr(self.app, "_dark_mode", False)))
+                self.query_one("#setup-url-box", Static).update(
+                    Text("Run `warden connect --app auto-pr` to connect GitHub Auto-PR.", style=pal.ink_muted)
+                )
+            return
+        self._setup_requested = True
+        self.run_worker(self._fetch_auto_pr_install_url())
+
+    async def _fetch_auto_pr_install_url(self) -> None:
+        assert self._api is not None
+        pal = get_palette(bool(getattr(self.app, "_dark_mode", False)))
+        box = self.query_one("#setup-url-box", Static)
+        open_btn = self.query_one("#btn-setup-browser", Button)
+        try:
+            res = await asyncio.to_thread(
+                self._api.request,
+                "POST",
+                "/v1/github/connect",
+                json_body={"app_kind": "rollout_write"},
+            )
+            url = str(res.get("install_url") or "")
+            expires = str(res.get("expires_at") or "")
+            if not url:
+                raise RuntimeError("API did not return a GitHub setup URL.")
+            self._install_url = url
+            open_btn.disabled = False
+            t = Text()
+            t.append("1. Click ", style=pal.ink)
+            t.append("Open GitHub Setup in Browser", style=f"bold {pal.emerald}")
+            t.append(" and select ", style=pal.ink)
+            t.append(self._slug, style=f"bold {pal.ink}")
+            t.append(".\n2. Return here and click ", style=pal.ink)
+            t.append("I've Connected It — Continue →", style=f"bold {pal.ink}")
+            t.append(" to choose your Auto-PR rules.\n\n", style=pal.ink)
+            t.append("URL: ", style=pal.ink_muted)
+            t.append(url, style=f"bold {pal.emerald}")
+            if expires:
+                t.append(f"\nExpires: {expires}", style=pal.ink_muted)
+            box.update(t)
+        except Exception as exc:
+            self._install_url = ""
+            open_btn.disabled = True
+            self._setup_requested = False
+            box.update(Text(f"✗ Failed to generate GitHub setup link: {exc}", style=f"bold {pal.clay}"))
+
+    async def _verify_connected_and_continue(self) -> None:
+        pal = get_palette(bool(getattr(self.app, "_dark_mode", False)))
+        status_box = self.query_one("#setup-status", Static)
+        if self._api is None:
+            self._step = "rules"
+            self._sync_step_visibility()
+            self._sync_buttons()
+            return
+        status_box.update(Text("Checking GitHub Auto-PR connection…", style=pal.ink_muted))
+        try:
+            data = await asyncio.to_thread(self._api.request, "GET", "/v1/repos")
+            repos = (data.get("repos") or []) if isinstance(data, dict) else []
+            matched = next(
+                (
+                    r
+                    for r in repos
+                    if str(r.get("id") or "") == self._repo_id
+                    or str(r.get("github_slug") or "").lower() == self._slug.lower()
+                ),
+                None,
+            )
+            if matched and matched.get("rollout_installation_id"):
+                self._has_auto_pr_app = True
+                if self._mode == "observe":
+                    self._mode = "safe_deps"
+                self._step = "rules"
+                self._sync_step_visibility()
+                self._sync_buttons()
+                return
+            status_box.update(
+                Text(
+                    "Not detected on GitHub yet — finish installing the Auto-PR app on this repo, "
+                    "then click Continue again (or click 'Configure Rules Anyway →').",
+                    style=pal.ochre,
+                )
+            )
+        except Exception as exc:
+            status_box.update(Text(f"✗ Connection check failed: {exc}", style=f"bold {pal.clay}"))
+
+    def _sync_buttons(self) -> None:
+        for m in ("observe", "safe_deps", "full"):
+            self.query_one(f"#btn-mode-{m}", Button).set_class(self._mode == m, "selected")
+        self.query_one("#btn-draft-true", Button).set_class(self._draft, "selected")
+        self.query_one("#btn-draft-false", Button).set_class(not self._draft, "selected")
+        self.query_one("#btn-enabled-true", Button).set_class(self._enabled, "selected")
+        self.query_one("#btn-enabled-false", Button).set_class(not self._enabled, "selected")
+
+        warn = self.query_one("#policy-warn", Static)
+        if self._mode != "observe" and not self._has_auto_pr_app:
+            warn.update(
+                "GitHub Auto-PR is not connected yet — click '← Connect GitHub' above so Warden can open PRs."
+            )
+        elif self._mode == "safe_deps":
+            warn.update("Safe deps: automatically opens PRs for dependency/lockfile bumps only (blocks code, CI & scripts).")
+        elif self._mode == "full":
+            warn.update("Full fixes: automatically opens PRs for both dependency updates and verified code/IaC patches.")
+        else:
+            warn.update("Off (observe): read-only scanning & triage only — never pushes branches or opens PRs.")
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+    @on(Button.Pressed, "#btn-setup-browser")
+    def _open_setup_browser(self) -> None:
+        if self._install_url:
+            webbrowser.open(self._install_url)
+
+    @on(Button.Pressed, "#btn-setup-continue")
+    def _continue_from_setup(self) -> None:
+        self.run_worker(self._verify_connected_and_continue())
+
+    @on(Button.Pressed, "#btn-setup-skip")
+    def _skip_to_rules(self) -> None:
+        self._step = "rules"
+        self._sync_step_visibility()
+        self._sync_buttons()
+
+    @on(Button.Pressed, "#btn-rules-back-setup")
+    def _back_to_setup(self) -> None:
+        self._step = "setup"
+        self._sync_step_visibility()
+        self._ensure_setup_link()
+
+    @on(Button.Pressed, "#btn-setup-cancel")
+    def _cancel_setup(self) -> None:
+        self.dismiss(None)
+
+    @on(Button.Pressed, "#btn-mode-observe")
+    def _set_observe(self) -> None:
+        self._mode = "observe"
+        self._sync_buttons()
+
+    @on(Button.Pressed, "#btn-mode-safe_deps")
+    def _set_safe_deps(self) -> None:
+        self._mode = "safe_deps"
+        self._sync_buttons()
+
+    @on(Button.Pressed, "#btn-mode-full")
+    def _set_full(self) -> None:
+        self._mode = "full"
+        self._sync_buttons()
+
+    @on(Button.Pressed, "#btn-draft-true")
+    def _set_draft_true(self) -> None:
+        self._draft = True
+        self._sync_buttons()
+
+    @on(Button.Pressed, "#btn-draft-false")
+    def _set_draft_false(self) -> None:
+        self._draft = False
+        self._sync_buttons()
+
+    @on(Button.Pressed, "#btn-enabled-true")
+    def _set_enabled_true(self) -> None:
+        self._enabled = True
+        self._sync_buttons()
+
+    @on(Button.Pressed, "#btn-enabled-false")
+    def _set_enabled_false(self) -> None:
+        self._enabled = False
+        self._sync_buttons()
+
+    @on(Button.Pressed, "#btn-policy-save")
+    def _save(self) -> None:
+        self.dismiss(
+            {
+                "auto_pr_mode": self._mode,
+                "auto_pr_draft": self._draft,
+                "enabled": self._enabled,
+            }
+        )
+
+    @on(Button.Pressed, "#btn-policy-cancel")
+    def _cancel(self) -> None:
+        self.dismiss(None)
+
+
+class RemoveRepoModal(ModalScreen[bool]):
+    """Safe confirmation modal before removing a repository from the active workspace (`-` / `Del`)."""
+
+    BINDINGS = [Binding("escape", "cancel", "Cancel", priority=True)]
+
+    DEFAULT_CSS = """
+    RemoveRepoModal {
+        align: center middle;
+        background: rgba(10, 13, 12, 0.62);
+    }
+    #remove-repo-dialog {
+        width: 74;
+        height: auto;
+        background: $ledger-surface;
+        color: $ledger-ink;
+        border: solid $ledger-border;
+        border-title-color: $ledger-ink;
+        border-title-style: bold;
+        border-title-background: $ledger-surface;
+        border-subtitle-color: $ledger-ink-muted;
+        border-subtitle-background: $ledger-surface;
+        padding: 1 2;
+    }
+    #remove-repo-note {
+        margin-top: 1;
+        padding: 1;
+        background: $ledger-subtle;
+        color: $ledger-ink-muted;
+        border: solid $ledger-line;
+        height: auto;
+    }
+    #remove-repo-footer {
+        height: auto;
+        margin-top: 1;
+        align: right middle;
+    }
+    #btn-remove-confirm {
+        background: #A83226;
+        color: #FFFFFF;
+        border: none;
+        margin-right: 1;
+    }
+    #btn-remove-cancel {
+        background: $ledger-surface;
+        color: $ledger-ink;
+        border: solid $ledger-border;
+    }
+    """
+
+    def __init__(
+        self,
+        repo: dict[str, Any],
+        *,
+        quota: tuple[int, int | None] = (0, None),
+    ) -> None:
+        super().__init__()
+        self._repo = repo
+        self._slug = str(repo.get("github_slug") or repo.get("id") or "-")
+        self._quota = quota
+
+    def compose(self) -> ComposeResult:
+        pal = get_palette(bool(getattr(self.app, "_dark_mode", False)))
+        used, max_r = self._quota
+        card = Vertical(id="remove-repo-dialog")
+        card.border_title = "■ Remove Repository"
+        card.border_subtitle = self._slug
+
+        body = Text()
+        body.append("Remove ", style=pal.ink)
+        body.append(self._slug, style=f"bold {pal.ink}")
+        body.append(" from this workspace?\n\n", style=pal.ink)
+        body.append("• Deletes ", style=f"bold {pal.clay}")
+        body.append(
+            "stored dependencies, triage findings, verified fixes, and baseline history for this repository.\n",
+            style=pal.ink,
+        )
+        if max_r is not None:
+            new_used = max(0, used - 1)
+            body.append("• Frees a workspace slot ", style=f"bold {pal.emerald}")
+            body.append(f"({new_used} / {max_r} repos after removal).\n", style=pal.ink)
+        body.append("• Opts out of auto-sync: ", style=f"bold {pal.ink}")
+        body.append(
+            "future Connect / installation syncs will skip this repo automatically. "
+            "You can restore it anytime from Add repo (c) or `warden repos restore`.",
+            style=pal.ink_muted,
+        )
+
+        note = Text()
+        note.append("GitHub permissions note: ", style=f"bold {pal.ink}")
+        note.append(
+            "Pushes stop scanning immediately. To also revoke GitHub-side permissions, "
+            "deselect this repository in your GitHub App installation settings.",
+            style=pal.ink_muted,
+        )
+
+        with card:
+            yield Static(body)
+            yield Static(note, id="remove-repo-note")
+            with Horizontal(id="remove-repo-footer"):
+                yield Button("Remove Repository", id="btn-remove-confirm")
+                yield Button("Cancel (Esc)", id="btn-remove-cancel")
+
+    def on_mount(self) -> None:
+        self.query_one("#btn-remove-cancel", Button).focus()
+
+    def action_cancel(self) -> None:
+        self.dismiss(False)
+
+    @on(Button.Pressed, "#btn-remove-confirm")
+    def _confirm(self) -> None:
+        self.dismiss(True)
+
+    @on(Button.Pressed, "#btn-remove-cancel")
+    def _cancel(self) -> None:
+        self.dismiss(False)
+
+
+class ConnectRepoModal(ModalScreen[bool]):
+    """Connect / add GitHub repositories via the signed Two-App installation handshake (`c` / `+`)."""
+
+    BINDINGS = [Binding("escape", "close_modal", "Close", priority=True)]
+
+    DEFAULT_CSS = """
+    ConnectRepoModal {
+        align: center middle;
+        background: rgba(10, 13, 12, 0.62);
+    }
+    #connect-dialog {
+        width: 78;
+        height: auto;
+        max-height: 90%;
+        overflow-y: auto;
+        background: $ledger-surface;
+        color: $ledger-ink;
+        border: solid $ledger-border;
+        border-title-color: $ledger-ink;
+        border-title-style: bold;
+        border-title-background: $ledger-surface;
+        border-subtitle-color: $ledger-ink-muted;
+        border-subtitle-background: $ledger-surface;
+        padding: 1 2;
+    }
+    #connect-actions {
+        height: auto;
+        margin-top: 1;
+    }
+    #btn-connect-core {
+        background: #1E6B52;
+        color: #FFFFFF;
+        border: none;
+        margin-right: 1;
+    }
+    #btn-connect-rollout {
+        background: $ledger-subtle;
+        color: $ledger-ink;
+        border: solid $ledger-border;
+    }
+    #connect-url-box {
+        margin-top: 1;
+        padding: 1;
+        background: $ledger-subtle;
+        color: $ledger-ink;
+        border: solid $ledger-line;
+        height: auto;
+    }
+    #connect-ignored-section {
+        margin-top: 1;
+        padding: 1;
+        background: $ledger-subtle;
+        border: solid $ledger-line;
+        height: auto;
+    }
+    .ignored-repo-row {
+        height: auto;
+        align-vertical: middle;
+        margin-top: 0;
+    }
+    .ignored-repo-slug {
+        width: 1fr;
+        color: $ledger-ink;
+    }
+    .btn-restore-ignored {
+        background: $ledger-surface;
+        color: $ledger-ink;
+        border: solid $ledger-border;
+        min-width: 12;
+    }
+    #connect-ignored-status {
+        margin-top: 1;
+        color: $ledger-ink-muted;
+        height: auto;
+    }
+    #connect-footer {
+        height: auto;
+        margin-top: 1;
+        align: right middle;
+    }
+    #btn-connect-browser {
+        background: $ledger-btn-inv-bg;
+        color: $ledger-btn-inv-fg;
+        border: none;
+        margin-right: 1;
+    }
+    #btn-connect-done {
+        background: $ledger-surface;
+        color: $ledger-ink;
+        border: solid $ledger-border;
+    }
+    """
+
+    def __init__(
+        self,
+        api: WardenAPIClient,
+        *,
+        workspace_label: str,
+        quota_label: str,
+        auto_start: str | None = None,
+        ignored_repos: list[dict[str, Any]] | None = None,
+    ) -> None:
+        super().__init__()
+        self._api = api
+        self._workspace_label = workspace_label
+        self._quota_label = quota_label
+        self._auto_start = auto_start
+        self._ignored_repos: list[dict[str, Any]] = list(ignored_repos or [])
+        self._restore_map: dict[str, str] = {}
+        self._install_url: str = ""
+        self._did_connect: bool = False
+
+    def on_mount(self) -> None:
+        if self._auto_start in {"core_readonly", "rollout_write"}:
+            self._start_handshake(self._auto_start)
+
+    def compose(self) -> ComposeResult:
+        pal = get_palette(bool(getattr(self.app, "_dark_mode", False)))
+        card = Vertical(id="connect-dialog")
+        card.border_title = "■ Connect GitHub Repositories"
+        card.border_subtitle = f"{self._workspace_label} · {self._quota_label}"
+        intro = Text()
+        intro.append("Add repositories by installing or updating the GitHub App for ", style=pal.ink)
+        intro.append(self._workspace_label, style=f"bold {pal.ink}")
+        intro.append(".\n", style=pal.ink)
+        intro.append("• Core App ", style=f"bold {pal.emerald}")
+        intro.append("(read-only): select repositories to monitor, scan, and triage.\n", style=pal.ink_muted)
+        intro.append("• Auto-PR App ", style=f"bold {pal.ink}")
+        intro.append("(opt-in writes): required only for repositories where you enable Auto-PR.", style=pal.ink_muted)
+        with card:
+            yield Static(intro)
+            with Horizontal(id="connect-actions"):
+                yield Button("Add / Select Repos (Core App)", id="btn-connect-core")
+                yield Button("Connect Auto-PR App (GitHub)", id="btn-connect-rollout")
+            yield Static(
+                Text("Choose an app above to generate a signed one-time GitHub install link.", style=pal.ink_muted),
+                id="connect-url-box",
+            )
+            if self._ignored_repos:
+                with Vertical(id="connect-ignored-section"):
+                    hdr = Text()
+                    hdr.append("Opted-out repositories ", style=f"bold {pal.ink}")
+                    hdr.append(
+                        f"({len(self._ignored_repos)} skipped by auto-sync)",
+                        style=pal.ink_muted,
+                    )
+                    yield Static(hdr)
+                    shown_ignored = self._ignored_repos[:6]
+                    for idx, item in enumerate(shown_ignored):
+                        slug = str(item.get("display_slug") or item.get("github_slug") or "").strip()
+                        if not slug:
+                            continue
+                        btn_id = f"btn-restore-ignored-{idx}"
+                        self._restore_map[btn_id] = slug
+                        with Horizontal(classes="ignored-repo-row"):
+                            yield Static(slug, classes="ignored-repo-slug")
+                            yield Button("Restore", id=btn_id, classes="btn-restore-ignored")
+                    if len(self._ignored_repos) > len(shown_ignored):
+                        more = len(self._ignored_repos) - len(shown_ignored)
+                        yield Static(
+                            Text(
+                                f"+{more} more opted-out repo(s) — run `warden repos ignored` to list all.",
+                                style=pal.ink_muted,
+                            )
+                        )
+                    yield Static("", id="connect-ignored-status")
+            with Horizontal(id="connect-footer"):
+                yield Button("Open in Browser", id="btn-connect-browser", disabled=True)
+                yield Button("Done & Refresh (Esc)", id="btn-connect-done")
+
+    def action_close_modal(self) -> None:
+        self.dismiss(self._did_connect)
+
+    @on(Button.Pressed, "#btn-connect-core")
+    def _connect_core(self) -> None:
+        self._start_handshake("core_readonly")
+
+    @on(Button.Pressed, "#btn-connect-rollout")
+    def _connect_rollout(self) -> None:
+        self._start_handshake("rollout_write")
+
+    def _start_handshake(self, app_kind: str) -> None:
+        pal = get_palette(bool(getattr(self.app, "_dark_mode", False)))
+        box = self.query_one("#connect-url-box", Static)
+        box.update(Text("Generating signed GitHub installation handshake…", style=pal.ink_muted))
+        self.run_worker(self._fetch_install_url(app_kind))
+
+    async def _fetch_install_url(self, app_kind: str) -> None:
+        pal = get_palette(bool(getattr(self.app, "_dark_mode", False)))
+        box = self.query_one("#connect-url-box", Static)
+        open_btn = self.query_one("#btn-connect-browser", Button)
+        try:
+            res = await asyncio.to_thread(
+                self._api.request,
+                "POST",
+                "/v1/github/connect",
+                json_body={"app_kind": app_kind},
+            )
+            url = str(res.get("install_url") or "")
+            slug = str(res.get("app_slug") or app_kind)
+            expires = str(res.get("expires_at") or "")
+            if not url:
+                raise RuntimeError("API did not return an install_url.")
+            self._install_url = url
+            self._did_connect = True
+            open_btn.disabled = False
+            t = Text()
+            t.append(f"App:      {slug} ({app_kind})\n", style=f"bold {pal.ink}")
+            t.append("Open URL: ", style=pal.ink_muted)
+            t.append(url, style=f"bold {pal.emerald}")
+            if expires:
+                t.append(f"\nExpires:  {expires}", style=pal.ink_muted)
+            t.append(
+                "\n\nOpen this URL in the Chrome profile signed in to your GitHub org, "
+                "select repositories, then click Done & Refresh.",
+                style=pal.ink_muted,
+            )
+            box.update(t)
+        except Exception as exc:
+            self._install_url = ""
+            open_btn.disabled = True
+            box.update(Text(f"✗ Failed to start GitHub connect: {exc}", style=f"bold {pal.clay}"))
+
+    @on(Button.Pressed, "#btn-connect-browser")
+    def _open_browser(self) -> None:
+        if self._install_url:
+            webbrowser.open(self._install_url)
+
+    @on(Button.Pressed, ".btn-restore-ignored")
+    def _on_restore_ignored(self, event: Button.Pressed) -> None:
+        btn_id = event.button.id or ""
+        slug = self._restore_map.get(btn_id)
+        if not slug:
+            return
+        event.button.disabled = True
+        event.button.label = "Restoring…"
+        self.run_worker(self._do_restore_ignored(btn_id, slug))
+
+    async def _do_restore_ignored(self, btn_id: str, slug: str) -> None:
+        pal = get_palette(bool(getattr(self.app, "_dark_mode", False)))
+        status_lbl = self.query_one("#connect-ignored-status", Static)
+        btn = self.query_one(f"#{btn_id}", Button)
+        try:
+            res = await asyncio.to_thread(
+                self._api.request,
+                "POST",
+                "/v1/repos/restore",
+                json_body={"github_slug": slug},
+            )
+            self._did_connect = True
+            btn.label = "✓ Restored"
+            btn.disabled = True
+            if res.get("reconnected"):
+                status_lbl.update(
+                    Text(f"✓ Restored and reconnected {slug}.", style=f"bold {pal.emerald}")
+                )
+            else:
+                status_lbl.update(
+                    Text(
+                        f"✓ Cleared opt-out for {slug}. Re-select it in GitHub if needed.",
+                        style=f"bold {pal.emerald}",
+                    )
+                )
+        except Exception as exc:
+            btn.label = "Restore"
+            btn.disabled = False
+            status_lbl.update(Text(f"✗ Restore failed for {slug}: {exc}", style=f"bold {pal.clay}"))
+
+    @on(Button.Pressed, "#btn-connect-done")
+    def _done(self) -> None:
+        self.dismiss(self._did_connect)
+
+
+def _kv_line(
+    out: Text,
+    label: str,
+    value: str | Text,
+    *,
+    pal: LedgerPalette = LIGHT_PALETTE,
+    width: int = 13,
+    value_style: str | None = None,
+) -> None:
+    if len(out):
+        out.append("\n")
+    out.append(f"{label:<{width}}", style=pal.ink_muted)
+    if isinstance(value, Text):
+        out.append_text(value)
+    else:
+        out.append(value or "-", style=value_style or pal.ink)
+
+
+class WardenRemoteTUI(App[None]):
+    """Stateless `B · Ledger` remote TUI talking strictly to the Control Plane API."""
+
+    TITLE = "Frenetic Warden"
+    SUB_TITLE = "EU-Sovereign Repository Security"
+
+    BINDINGS = [
+        Binding("1", "tab_repos", "Repositories", show=False),
+        Binding("2", "tab_advisories", "Advisories", show=False),
+        Binding("3", "tab_triage", "Triage", show=False),
+        Binding("4", "tab_fixes", "Fixes", show=False),
+        Binding("5", "tab_prs", "Pull requests", show=False),
+        Binding("f1", "help", "Help", priority=True),
+        Binding("question_mark", "help", "Help", show=False),
+        Binding("f2", "scan_selected", "Scan", priority=True),
+        Binding("s", "scan_selected", "Scan", show=False),
+        Binding("f3", "show_detail", "Detail", priority=True),
+        Binding("d", "show_detail", "Detail", show=False),
+        Binding("j", "cursor_down", "Down", show=False),
+        Binding("k", "cursor_up", "Up", show=False),
+        Binding("f4", "approve_selected", "Approve", priority=True),
+        Binding("a", "approve_selected", "Approve", show=False),
+        Binding("f5", "open_pr_selected", "Open PR", priority=True),
+        Binding("o", "open_pr_selected", "Open PR", show=False),
+        Binding("f6", "reject_selected", "Reject", priority=True),
+        Binding("x", "reject_selected", "Reject", show=False),
+        Binding("f7", "toggle_filter", "Filter", priority=True),
+        Binding("slash", "toggle_filter", "Filter", show=False),
+        Binding("f8", "export_sarif", "SARIF", priority=True),
+        Binding("e", "export_sarif", "SARIF", show=False),
+        Binding("f9", "policy_selected", "Policy", priority=True),
+        Binding("p", "policy_selected", "Policy", show=False),
+        Binding("c", "connect_repos", "Add repo", show=False),
+        Binding("plus", "connect_repos", "Add repo", show=False),
+        Binding("minus", "remove_repo_selected", "Remove repo", show=False),
+        Binding("delete", "remove_repo_selected", "Remove repo", show=False),
+        Binding("t", "toggle_theme", "Theme", show=False),
+        Binding("v", "cycle_audit_severity", "Severity filter", show=False),
+        Binding("left_square_bracket", "prev_audits_page", "Prev audits page", show=False),
+        Binding("right_square_bracket", "next_audits_page", "Next audits page", show=False),
+        Binding("r", "refresh", "Refresh", show=False),
+        Binding("f10", "quit", "Quit", priority=True),
+        Binding("q", "quit", "Quit", show=False),
+        Binding("escape", "clear_filter", "Clear filter", show=False),
+    ]
+
+    DEFAULT_CSS = """
+    Screen {
+        background: $ledger-canvas;
+        color: $ledger-ink;
+        layout: vertical;
+    }
+
+    /* Top obsidian navigation bar */
+    #top-bar {
+        height: 1;
+        dock: top;
+        background: $ledger-topbar;
+        color: $ledger-topbar-ink;
+        padding: 0 1;
+        layout: horizontal;
+    }
+    #brand-chip {
+        width: auto;
+        padding: 0 2 0 1;
+        background: $ledger-topbar;
+        color: $ledger-topbar-ink;
+    }
+    .nav-tab {
+        width: auto;
+        height: 1;
+        margin-right: 1;
+        background: $ledger-topbar;
+        color: $ledger-topbar-muted;
+    }
+    .nav-tab:hover {
+        background: $ledger-topbar-hover;
+        color: $ledger-topbar-ink;
+    }
+    .nav-tab.active {
+        background: $ledger-canvas;
+        color: $ledger-ink;
+        text-style: bold;
+    }
+    #top-spacer {
+        width: 1fr;
+    }
+    #top-status {
+        width: auto;
+        padding: 0 1;
+        background: $ledger-topbar;
+        color: $ledger-topbar-ink;
+    }
+    #theme-chip {
+        width: auto;
+        height: 1;
+        padding: 0 1;
+        background: $ledger-topbar;
+        color: $ledger-topbar-muted;
+    }
+    #theme-chip:hover {
+        background: $ledger-topbar-hover;
+        color: $ledger-topbar-ink;
+    }
+
+    /* Context summary ribbon */
+    #summary-ribbon {
+        height: 1;
+        margin-top: 1;
+        margin-bottom: 0;
+        background: $ledger-subtle;
+        color: $ledger-ink;
+        padding: 0 2;
+        layout: horizontal;
+    }
+    #ribbon-kpis {
+        width: 1fr;
+        height: 1;
+        background: $ledger-subtle;
+        color: $ledger-ink;
+    }
+    #advisory-status {
+        width: auto;
+        max-width: 38%;
+        height: 1;
+        padding-left: 2;
+        background: $ledger-subtle;
+        color: $ledger-ink-muted;
+        text-align: right;
+        text-overflow: ellipsis;
+        overflow: hidden;
+    }
+
+    /* Inline filter bar (toggled by F7 / /) */
+    #filter-bar {
+        display: none;
+        height: 3;
+        background: $ledger-canvas;
+        padding: 0 2;
+        layout: horizontal;
+        align-vertical: middle;
+    }
+    #filter-bar.visible {
+        display: block;
+    }
+    #filter-input {
+        width: 1fr;
+        background: $ledger-surface;
+        color: $ledger-ink;
+        border: solid $ledger-border;
+    }
+    #filter-input:focus {
+        border: solid $ledger-emerald;
+    }
+
+    /* Main workspace paper canvas */
+    #workspace-body {
+        height: 1fr;
+        background: $ledger-canvas;
+        padding: 1 2 0 2;
+        layout: vertical;
+    }
+
+    /* Top bordered Ledger table card */
+    #ledger-table-card {
+        height: 1fr;
+        min-height: 9;
+        background: $ledger-surface;
+        color: $ledger-ink;
+        border: solid $ledger-border;
+        border-title-color: $ledger-ink;
+        border-title-style: bold;
+        border-title-background: $ledger-surface;
+        border-title-align: left;
+        border-subtitle-color: $ledger-ink-muted;
+        border-subtitle-background: $ledger-surface;
+        border-subtitle-align: right;
+        layout: vertical;
+        padding: 0 1;
+    }
+    #view-switcher {
+        height: 1fr;
+        background: $ledger-surface;
+    }
+    DataTable {
+        height: 1fr;
+        background: $ledger-surface;
+        color: $ledger-ink;
+        scrollbar-background: $ledger-subtle;
+        scrollbar-color: $ledger-border;
+        scrollbar-color-hover: $ledger-ink-muted;
+        scrollbar-color-active: $ledger-emerald;
+    }
+    DataTable > .datatable--header {
+        background: $ledger-surface;
+        color: $ledger-ink-muted;
+        text-style: bold;
+    }
+    DataTable > .datatable--header-hover {
+        background: $ledger-subtle;
+        color: $ledger-ink;
+    }
+    DataTable > .datatable--odd-row {
+        background: $ledger-surface;
+        color: $ledger-ink;
+    }
+    DataTable > .datatable--even-row {
+        background: $ledger-emerald-soft;
+        color: $ledger-ink;
+    }
+    DataTable > .datatable--cursor {
+        background: $ledger-cursor-bg;
+        color: $ledger-cursor-fg;
+        text-style: bold;
+    }
+    DataTable > .datatable--hover {
+        background: $ledger-subtle;
+        color: $ledger-ink;
+    }
+    DataTable:focus > .datatable--cursor {
+        background: $ledger-cursor-bg;
+        color: $ledger-cursor-fg;
+    }
+
+    #table-footer {
+        height: 2;
+        background: $ledger-surface;
+        color: $ledger-ink-muted;
+        border-top: solid $ledger-line;
+        padding: 0 1;
+        layout: horizontal;
+    }
+    #table-footer-left {
+        width: auto;
+        color: $ledger-ink-muted;
+    }
+    #table-footer-right {
+        width: 1fr;
+        text-align: right;
+        color: $ledger-ink-muted;
+    }
+
+    /* Bottom split detail cards */
+    #detail-split {
+        height: 14;
+        min-height: 10;
+        margin-top: 1;
+        margin-bottom: 1;
+        layout: horizontal;
+    }
+    .detail-card {
+        height: 1fr;
+        background: $ledger-surface;
+        color: $ledger-ink;
+        border: solid $ledger-border;
+        border-title-color: $ledger-ink;
+        border-title-style: bold;
+        border-title-background: $ledger-surface;
+        border-title-align: left;
+        border-subtitle-color: $ledger-ink-muted;
+        border-subtitle-background: $ledger-surface;
+        border-subtitle-align: right;
+        padding: 0 1;
+        scrollbar-background: $ledger-subtle;
+        scrollbar-color: $ledger-border;
+    }
+    #detail-left {
+        width: 44%;
+        margin-right: 1;
+    }
+    #detail-right {
+        width: 56%;
+    }
+    .detail-body {
+        width: 1fr;
+        color: $ledger-ink;
+        background: $ledger-surface;
+    }
+
+    /* Bottom F-key action bar */
+    #action-bar {
+        height: 2;
+        dock: bottom;
+        background: $ledger-subtle;
+        color: $ledger-ink;
+        border-top: solid $ledger-line;
+        padding: 0 1;
+        layout: horizontal;
+    }
+    .action-chip {
+        width: auto;
+        height: 1;
+        margin-right: 0;
+        background: $ledger-subtle;
+        color: $ledger-ink;
+    }
+    .action-chip:hover {
+        background: $ledger-line;
+    }
+    .action-chip.primary {
+        background: #1E6B52;
+        color: #FFFFFF;
+        text-style: bold;
+    }
+    .action-chip.primary:hover {
+        background: $ledger-emerald-hover;
+    }
+    #action-spacer {
+        width: 1fr;
+    }
+    #action-status {
+        width: auto;
+        height: 1;
+        padding: 0 1;
+        color: $ledger-ink-muted;
+        text-align: right;
+    }
+    """
+
+    def __init__(self, client: WardenAPIClient, *, dark: bool | None = None) -> None:
+        super().__init__()
+        self.api = client
+        self._explicit_dark = dark
+        self._dark_mode: bool = _load_ui_dark_pref() if dark is None else bool(dark)
+        self.register_theme(LEDGER_LIGHT_THEME)
+        self.register_theme(LEDGER_DARK_THEME)
+        self.theme = LEDGER_DARK_THEME.name if self._dark_mode else LEDGER_LIGHT_THEME.name
+        self._refresh_worker: Worker | None = None
+        self._active_tab: str = "triage"
+        self._filter_query: str = ""
+        self._status_toast: tuple[str, str] | None = None
+
+        # Cached API state
+        self._session: dict[str, Any] = {}
+        self._repos: list[dict[str, Any]] = []
+        self._ignored_repos: list[dict[str, Any]] = []
+        self._repo_quota: tuple[int, int | None] = (0, None)
+        self._repos_by_id: dict[str, dict[str, Any]] = {}
+        self._advisories: list[dict[str, Any]] = []
+        self._advisories_counts: dict[str, Any] = {}
+        self._audits: list[dict[str, Any]] = []
+        self._audits_severity_filter: str | None = None
+        self._audits_limit: int = 100
+        self._audits_offset: int = 0
+        self._audits_total_count: int = 0
+        self._audits_truncated: bool = False
+        self._triage: list[dict[str, Any]] = []
+        self._triage_counts: dict[str, Any] = {}
+        self._triage_limit: int = 120
+        self._triage_offset: int = 0
+        self._triage_total_count: int = 0
+        self._triage_truncated: bool = False
+        self._search_debounce_timer: Timer | None = None
+        self._last_triage_server_q: str = ""
+        self._unified_triage: list[dict[str, Any]] = []
+        self._fixes: list[dict[str, Any]] = []
+        self._fixes_by_id: dict[str, dict[str, Any]] = {}
+        self._fixes_by_finding: dict[str, dict[str, Any]] = {}
+        self._fixes_by_repo_adv: dict[tuple[str, str], dict[str, Any]] = {}
+        self._prs: list[dict[str, Any]] = []
+        self._advisory_feed: str = ""
+
+        # Currently displayed (filtered + sorted) rows per tab
+        self._shown_rows: dict[str, list[dict[str, Any]]] = {
+            "repos": [],
+            "advisories": [],
+            "triage": [],
+            "fixes": [],
+            "prs": [],
+        }
+
+        raw_url = str(getattr(client, "api_url", "") or "https://api.freneticsecurity.com")
+        parsed = urlparse(raw_url)
+        self._api_host = parsed.netloc or raw_url
+
+    @property
+    def _pal(self) -> LedgerPalette:
+        return get_palette(self._dark_mode)
+
+    def compose(self) -> ComposeResult:
+        # 1. Top obsidian navigation bar
+        with Horizontal(id="top-bar"):
+            brand = Text()
+            brand.append("■ ", style=f"bold {EMERALD_DARK}")
+            brand.append("FRENETIC ", style=f"bold {INV_TEXT}")
+            brand.append("WARDEN", style=INV_MUTED)
+            yield Static(brand, id="brand-chip")
+            for key, num, label in _TAB_META:
+                yield NavTab(key, num, label, id=f"nav-{key}")
+            yield Static("", id="top-spacer")
+            yield Static("", id="top-status")
+            yield ActionChip("t", "Dark", "toggle_theme", id="theme-chip")
+
+        # 2. Context summary ribbon
+        with Horizontal(id="summary-ribbon"):
+            yield Static("", id="ribbon-kpis")
+            yield Static("", id="advisory-status")
+
+        # 3. Collapsible inline filter bar
+        with Horizontal(id="filter-bar"):
+            yield Input(
+                placeholder="Search view / full triage DB by repo, CVE, rule, file, status, verdict… (Enter to apply, Esc to clear)",
+                id="filter-input",
+            )
+
+        # 4. Mineral paper workspace body
+        with Vertical(id="workspace-body"):
+            with Vertical(id="ledger-table-card"):
+                with ContentSwitcher(initial="tbl-triage", id="view-switcher"):
+                    yield LedgerDataTable(id="tbl-repos", cursor_type="row", zebra_stripes=True)
+                    yield LedgerDataTable(id="tbl-advisories", cursor_type="row", zebra_stripes=True)
+                    yield LedgerDataTable(id="tbl-triage", cursor_type="row", zebra_stripes=True)
+                    yield LedgerDataTable(id="tbl-fixes", cursor_type="row", zebra_stripes=True)
+                    yield LedgerDataTable(id="tbl-prs", cursor_type="row", zebra_stripes=True)
+                with Horizontal(id="table-footer"):
+                    yield Static("row 0 of 0", id="table-footer-left")
+                    yield Static("", id="table-footer-right")
+
+            with Horizontal(id="detail-split"):
+                with VerticalScroll(id="detail-left", classes="detail-card"):
+                    yield Static("", id="detail-left-body", classes="detail-body")
+                with VerticalScroll(id="detail-right", classes="detail-card"):
+                    yield Static("", id="detail-right-body", classes="detail-body")
+
+        # 5. Bottom context-aware F-key action bar (Auto-PR lives directly in the Repos list!)
+        with Horizontal(id="action-bar"):
+            yield ActionChip("c", "Add repo", "connect_repos", id="chip-connect")
+            yield ActionChip("-", "Remove", "remove_repo_selected", id="chip-remove")
+            yield ActionChip("F2", "Scan", "scan_selected", id="chip-scan")
+            yield ActionChip("F3", "Detail", "show_detail", id="chip-detail")
+            yield ActionChip("F4", "Approve", "approve_selected", id="chip-approve")
+            yield ActionChip("F5", "Open PR", "open_pr_selected", primary=True, id="chip-open-pr")
+            yield ActionChip("F6", "Reject", "reject_selected", id="chip-reject")
+            yield ActionChip("F7", "Filter", "toggle_filter", id="chip-filter")
+            yield ActionChip("F8", "SARIF", "export_sarif", id="chip-sarif")
+            yield ActionChip("F1", "Help", "help", id="chip-help")
+            yield ActionChip("F10", "Quit", "quit", id="chip-quit")
+            yield Static("", id="action-spacer")
+            yield Static(self._api_host, id="action-status")
+
+    def on_mount(self) -> None:
+        for tab_key in _TABLE_COLUMNS:
+            self._prepare_table_for_rows(tab_key)
+        self._update_nav_tabs()
+        self._update_top_status()
+        self._update_action_chips()
+        self._sync_action_bar_for_tab()
+        self._update_table_chrome()
+        self._sync_switcher_to_active_tab()
+        self._render_summary_ribbon()
+        self._render_detail_panes()
+        self.query_one("#tbl-triage", DataTable).focus()
+        self.action_refresh()
+        self.set_interval(12.0, self._maybe_auto_refresh)
+
+    def _sync_action_bar_for_tab(self) -> None:
+        visible_by_tab: dict[str, set[str]] = {
+            "repos": {"chip-connect", "chip-remove", "chip-scan", "chip-sarif", "chip-filter", "chip-help", "chip-quit"},
+            "advisories": {"chip-scan", "chip-detail", "chip-filter", "chip-help", "chip-quit"},
+            "triage": {"chip-detail", "chip-approve", "chip-open-pr", "chip-reject", "chip-filter", "chip-help", "chip-quit"},
+            "fixes": {"chip-detail", "chip-approve", "chip-open-pr", "chip-reject", "chip-filter", "chip-help", "chip-quit"},
+            "prs": {"chip-detail", "chip-filter", "chip-help", "chip-quit"},
+        }
+        allowed = visible_by_tab.get(self._active_tab, set())
+        for chip in self.query("#action-bar ActionChip"):
+            if chip.id:
+                chip.display = chip.id in allowed
+
+    def _update_action_chips(self) -> None:
+        for chip in self.query(ActionChip):
+            if chip.id == "theme-chip":
+                t = Text()
+                t.append("☾ " if not self._dark_mode else "☀ ", style=EMERALD_DARK)
+                t.append("Dark" if not self._dark_mode else "Light", style=INV_MUTED)
+                chip.update(t)
+            else:
+                chip.refresh_theme(dark=self._dark_mode)
+
+    def action_toggle_theme(self) -> None:
+        self._dark_mode = not self._dark_mode
+        self.theme = LEDGER_DARK_THEME.name if self._dark_mode else LEDGER_LIGHT_THEME.name
+        if self._explicit_dark is None:
+            _save_ui_dark_pref(self._dark_mode)
+        self._update_nav_tabs()
+        self._update_top_status()
+        self._update_action_chips()
+        self._rerender_all_tables()
+        self._set_toast(f"● Switched to {'Dark' if self._dark_mode else 'Light'} mode")
+
+    def _sync_switcher_to_active_tab(self) -> None:
+        # ContentSwitcher matches direct child widget IDs (`tbl-repos`, `tbl-advisories`, ...)
+        target_id = _TAB_TABLE_IDS[self._active_tab].lstrip("#")
+        self.query_one("#view-switcher", ContentSwitcher).current = target_id
+
+    def _maybe_auto_refresh(self) -> None:
+        if (
+            len(self.screen_stack) == 1
+            and self._active_tab in {"repos", "advisories", "triage", "fixes", "prs"}
+            and (self._refresh_worker is None or self._refresh_worker.is_finished)
+        ):
+            self.action_refresh()
+
+    # ------------------------------------------------------------------
+    # Refresh & Parallel Data Loading
+    # ------------------------------------------------------------------
+
+    def action_refresh(self) -> None:
+        if self._refresh_worker is None or self._refresh_worker.is_finished:
+            self._refresh_worker = self.run_worker(self._refresh_tables())
+
+    async def _refresh_tables(self) -> None:
+        await asyncio.gather(
+            self._load_session(),
+            self._load_repos(),
+            self._load_advisories(),
+            self._load_audits(),
+            self._load_triage(),
+            self._load_fixes(),
+            self._load_prs(),
+        )
+
+    async def _load_session(self) -> None:
+        try:
+            data = await asyncio.to_thread(self.api.request, "GET", "/v1/auth/whoami")
+            if isinstance(data, dict):
+                self._session = data
+        except Exception:
+            pass
+        self._update_top_status()
+        if self._active_tab == "repos":
+            self._update_table_chrome()
+
+    async def _load_repos(self) -> None:
+        try:
+            data = await asyncio.to_thread(self.api.request, "GET", "/v1/repos")
+            repos = (data.get("repos") or []) if isinstance(data, dict) else []
+            ignored = (data.get("ignored_repos") or []) if isinstance(data, dict) else []
+            self._repos = repos
+            self._ignored_repos = ignored
+            self._repo_quota = (
+                int(data.get("repo_count", len(repos))) if isinstance(data, dict) else len(repos),
+                data.get("max_repos") if isinstance(data, dict) else None,
+            )
+            self._repos_by_id = {str(r.get("id")): r for r in repos if r.get("id")}
+        except Exception as exc:
+            self._render_table_error("repos", str(exc))
+            return
+        self._render_repos_table()
+        # Refresh views that display repo slugs once repos arrive
+        if self._triage or self._audits:
+            self._render_triage_table()
+        if self._fixes:
+            self._render_fixes_table()
+        if self._prs:
+            self._render_prs_table()
+        self._update_nav_tabs()
+        self._update_top_status()
+        self._render_summary_ribbon()
+        self._render_detail_panes()
+
+    async def _load_advisories(self) -> None:
+        try:
+            data = await asyncio.to_thread(
+                self.api.request, "GET", "/v1/advisories", params={"limit": "120"}
+            )
+            if isinstance(data, dict):
+                self._advisories = data.get("advisories") or []
+                self._advisories_counts = data.get("counts") or {}
+                if data.get("advisory_feed"):
+                    self._advisory_feed = str(data["advisory_feed"])
+                    self.query_one("#advisory-status", Static).update(self._advisory_feed)
+            else:
+                self._advisories = []
+                self._advisories_counts = {}
+        except Exception as exc:
+            self._render_table_error("advisories", str(exc))
+            return
+        self._render_advisories_table()
+        self._update_nav_tabs()
+        self._render_summary_ribbon()
+        if self._active_tab == "advisories":
+            self._render_detail_panes()
+
+    def _server_search_query(self) -> str:
+        """Extract DB-searchable tokens from F7 filter text, omitting UI-only labels."""
+        tokens = [
+            tok
+            for tok in self._filter_query.strip().split()
+            if tok.lower() not in _UI_ONLY_FILTER_TOKENS
+        ]
+        return " ".join(tokens)
+
+    async def _reload_triage_server(self) -> None:
+        await asyncio.gather(self._load_triage(), self._load_audits())
+
+    def _trigger_triage_server_reload(self, *, immediate: bool = False) -> None:
+        if self._search_debounce_timer is not None:
+            self._search_debounce_timer.stop()
+            self._search_debounce_timer = None
+        if immediate:
+            self._last_triage_server_q = self._server_search_query()
+            self.run_worker(self._reload_triage_server(), exclusive=True, group="triage-server")
+            return
+
+        def _fire() -> None:
+            self._search_debounce_timer = None
+            self._last_triage_server_q = self._server_search_query()
+            self.run_worker(self._reload_triage_server(), exclusive=True, group="triage-server")
+
+        self._search_debounce_timer = self.set_timer(0.2, _fire)
+
+    async def _load_audits(self) -> None:
+        try:
+            params: dict[str, str] = {
+                "status": "OPEN",
+                "unlinked_only": "true",
+                "limit": str(self._audits_limit),
+                "offset": str(self._audits_offset),
+            }
+            if self._audits_severity_filter:
+                params["severity"] = self._audits_severity_filter
+            else:
+                params["exclude_low"] = "true"
+            server_q = self._server_search_query()
+            if server_q:
+                params["q"] = server_q
+            data = await asyncio.to_thread(
+                self.api.request, "GET", "/v1/audits", params=params
+            )
+            if isinstance(data, dict):
+                if data.get("advisory_feed") and not self._advisory_feed:
+                    self._advisory_feed = str(data["advisory_feed"])
+                    self.query_one("#advisory-status", Static).update(self._advisory_feed)
+                self._audits = data.get("findings") or []
+                self._audits_total_count = (
+                    int(data["total_count"])
+                    if data.get("total_count") is not None
+                    else len(self._audits)
+                )
+                self._audits_truncated = bool(data.get("truncated", False))
+            else:
+                self._audits = []
+                self._audits_total_count = 0
+                self._audits_truncated = False
+        except Exception:
+            return
+        self._render_triage_table()
+        self._update_nav_tabs()
+        self._render_summary_ribbon()
+        if self._active_tab in {"triage", "repos"}:
+            self._render_detail_panes()
+
+    async def _load_triage(self) -> None:
+        try:
+            params: dict[str, str] = {
+                "limit": str(self._triage_limit),
+                "offset": str(self._triage_offset),
+            }
+            if self._audits_severity_filter == "LOW":
+                params["include_all"] = "true"
+            server_q = self._server_search_query()
+            if server_q:
+                params["q"] = server_q
+            data = await asyncio.to_thread(self.api.request, "GET", "/v1/triage", params=params)
+            if isinstance(data, dict):
+                self._triage = data.get("items") or []
+                self._triage_counts = data.get("counts") or {}
+                self._triage_total_count = (
+                    int(data["total_count"])
+                    if data.get("total_count") is not None
+                    else int(self._triage_counts.get("total") or len(self._triage))
+                )
+                self._triage_truncated = bool(data.get("truncated", False))
+                if data.get("advisory_feed") and not self._advisory_feed:
+                    self._advisory_feed = str(data["advisory_feed"])
+                    self.query_one("#advisory-status", Static).update(self._advisory_feed)
+            else:
+                self._triage = []
+                self._triage_counts = {}
+                self._triage_total_count = 0
+                self._triage_truncated = False
+        except Exception as exc:
+            self._render_table_error("triage", str(exc))
+            return
+        self._render_triage_table()
+        self._update_nav_tabs()
+        self._render_summary_ribbon()
+        if self._active_tab == "triage":
+            self._render_detail_panes()
+
+    async def _load_fixes(self) -> None:
+        try:
+            data = await asyncio.to_thread(self.api.request, "GET", "/v1/fixes")
+            fixes = (data.get("fixes") or []) if isinstance(data, dict) else []
+            self._fixes = fixes
+            self._index_fixes(fixes)
+        except Exception as exc:
+            self._render_table_error("fixes", str(exc))
+            return
+        self._render_fixes_table()
+        # Re-render Triage so 4-dot fix badges & right-pane diffs link immediately
+        if self._triage or self._audits:
+            self._render_triage_table()
+        self._update_nav_tabs()
+        self._render_summary_ribbon()
+        if self._active_tab in {"fixes", "triage", "prs"}:
+            self._render_detail_panes()
+
+    async def _load_prs(self) -> None:
+        try:
+            data = await asyncio.to_thread(self.api.request, "GET", "/v1/rollout/prs")
+            self._prs = (data.get("pull_requests") or []) if isinstance(data, dict) else []
+        except Exception as exc:
+            self._render_table_error("prs", str(exc))
+            return
+        self._render_prs_table()
+        self._update_nav_tabs()
+        self._render_summary_ribbon()
+        if self._active_tab == "prs":
+            self._render_detail_panes()
+
+    def _index_fixes(self, fixes: list[dict[str, Any]]) -> None:
+        self._fixes_by_id = {}
+        self._fixes_by_finding = {}
+        self._fixes_by_repo_adv = {}
+        for fx in fixes:
+            fx_id = str(fx.get("id") or "")
+            if fx_id:
+                self._fixes_by_id[fx_id] = fx
+            fid = str(fx.get("finding_id") or "")
+            if fid and fid not in self._fixes_by_finding:
+                self._fixes_by_finding[fid] = fx
+            rid = str(fx.get("repo_id") or "")
+            adv = str(fx.get("advisory_id") or "")
+            if rid and adv and (rid, adv) not in self._fixes_by_repo_adv:
+                self._fixes_by_repo_adv[(rid, adv)] = fx
+
+    # ------------------------------------------------------------------
+    # Table Rendering
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _row_identity(tab_key: str, rec: dict[str, Any]) -> str:
+        if tab_key == "triage":
+            return f"{rec.get('_kind', 'job')}:{rec.get('id') or rec.get('finding_id') or ''}"
+        if tab_key == "advisories":
+            return str(
+                rec.get("id")
+                or f"{rec.get('source')}:{rec.get('external_id')}:{rec.get('ecosystem')}:{rec.get('package_name')}"
+            )
+        if tab_key == "prs":
+            return str(rec.get("id") or f"{rec.get('repo_id')}:{rec.get('pr_number')}:{rec.get('branch_name')}")
+        return str(rec.get("id") or "")
+
+    def _capture_selection(self, tab_key: str) -> tuple[str | None, int, float, float]:
+        tbl = self.query_one(_TAB_TABLE_IDS[tab_key], DataTable)
+        prev_row = tbl.cursor_row if tbl.row_count else 0
+        prev_scroll_y = float(tbl.scroll_y)
+        prev_scroll_x = float(tbl.scroll_x)
+        prev_shown = self._shown_rows.get(tab_key) or []
+        selected_id: str | None = None
+        # When parked on row 0, stay on the head of the live queue/feed; when inspecting
+        # a specific item further down (`prev_row > 0`), keep the cursor locked to that item.
+        if prev_row > 0 and prev_shown and 0 <= prev_row < len(prev_shown):
+            selected_id = self._row_identity(tab_key, prev_shown[prev_row])
+        return selected_id, prev_row, prev_scroll_y, prev_scroll_x
+
+    def _prepare_table_for_rows(self, tab_key: str) -> DataTable:
+        """Keep fixed-width columns intact across refreshes; clear rows only."""
+        tbl = self.query_one(_TAB_TABLE_IDS[tab_key], DataTable)
+        spec = _TABLE_COLUMNS[tab_key]
+        expected_keys = [k for k, _, _ in spec]
+        current_keys = [col.key.value for col in tbl.ordered_columns]
+        if current_keys != expected_keys:
+            tbl.clear(columns=True)
+            for col_key, label, width in spec:
+                tbl.add_column(label, width=width, key=col_key)
+        else:
+            tbl.clear(columns=False)
+        return tbl
+
+    def _restore_selection(
+        self,
+        tab_key: str,
+        tbl: DataTable,
+        shown: list[dict[str, Any]],
+        *,
+        selected_id: str | None,
+        prev_row: int,
+        prev_scroll_y: float,
+        prev_scroll_x: float,
+    ) -> None:
+        self._shown_rows[tab_key] = shown
+        if shown:
+            target_row = min(max(0, prev_row), len(shown) - 1)
+            if selected_id:
+                for idx, rec in enumerate(shown):
+                    if self._row_identity(tab_key, rec) == selected_id:
+                        target_row = idx
+                        break
+            tbl.move_cursor(row=target_row, animate=False)
+            if prev_scroll_y > 0 or prev_scroll_x > 0:
+                max_y = max(0, len(shown) - 1)
+                tbl.scroll_y = min(prev_scroll_y, float(max_y))
+                tbl.scroll_x = prev_scroll_x
+                tbl.scroll_target_y = tbl.scroll_y
+                tbl.scroll_target_x = tbl.scroll_x
+        if self._active_tab == tab_key:
+            self._update_table_chrome()
+
+    def _render_table_error(self, tab_key: str, message: str) -> None:
+        tbl = self._prepare_table_for_rows(tab_key)
+        spec = _TABLE_COLUMNS[tab_key]
+        cells: list[Any] = [
+            _cell_text("ERR", spec[0][2], style=f"bold {self._pal.clay}"),
+            _cell_text(message, spec[1][2], style=self._pal.clay),
+        ]
+        for _, _, width in spec[2:]:
+            cells.append(_cell_text("-", width, style=self._pal.ink_faint))
+        tbl.add_row(*cells)
+        self._shown_rows[tab_key] = []
+        if self._active_tab == tab_key:
+            self._update_table_chrome()
+
+    def _matches_filter(self, *fields: Any) -> bool:
+        q = self._filter_query.strip().lower()
+        if not q:
+            return True
+        hay = " ".join(str(v or "") for v in fields).lower()
+        return all(tok in hay for tok in q.split())
+
+    def _repo_slug_for(self, repo_id: Any) -> str:
+        if not repo_id:
+            return "-"
+        rec = self._repos_by_id.get(str(repo_id))
+        return str(rec.get("github_slug")) if rec and rec.get("github_slug") else str(repo_id)[:12]
+
+    def _resolve_fix_for_triage_item(self, item: dict[str, Any]) -> dict[str, Any] | None:
+        fx_id = str(item.get("fix_id") or "")
+        if fx_id and fx_id in self._fixes_by_id:
+            return self._fixes_by_id[fx_id]
+        fid = str(item.get("finding_id") or "")
+        if fid and fid in self._fixes_by_finding:
+            return self._fixes_by_finding[fid]
+        rid = str(item.get("repo_id") or "")
+        adv = str(item.get("advisory_id") or item.get("rule_id") or "")
+        if rid and adv:
+            return self._fixes_by_repo_adv.get((rid, adv))
+        return None
+
+    def _build_unified_triage_items(self) -> list[dict[str, Any]]:
+        """Merge `/v1/triage` pipeline jobs + unlinked open `/v1/audits` findings (MEDIUM+ or KEV/Malware)."""
+        findings_by_id = {str(f.get("id") or ""): f for f in self._audits if f.get("id")}
+        covered_findings: set[str] = set()
+        merged: list[dict[str, Any]] = []
+
+        def _meets_triage_threshold(item: dict[str, Any]) -> bool:
+            sev = str(item.get("severity") or "").strip().upper()
+            if self._audits_severity_filter:
+                return sev == self._audits_severity_filter
+            if item.get("kev_listed") or item.get("is_malware"):
+                return True
+            if sev in {"CRITICAL", "HIGH", "MEDIUM"}:
+                return True
+            if sev in {"LOW", "INFO"}:
+                return False
+            # Keep repo-level pipeline jobs (REPO_SNAPSHOT, TIER1_AUDIT, CODE_AUDIT, BASELINE_CHECK, ROLLOUT_PR)
+            return item.get("_kind") == "job" and str(item.get("job_type") or "").upper() not in {
+                "CVE_TRIAGE",
+                "REMEDIATION",
+            }
+
+        for j in self._triage:
+            row = dict(j)
+            row["_kind"] = "job"
+            fid = str(row.get("finding_id") or "")
+            if fid:
+                covered_findings.add(fid)
+                linked = findings_by_id.get(fid)
+                if linked:
+                    row.setdefault("file_path", linked.get("file_path") or "")
+                    row.setdefault("line_number", linked.get("line_number") or 0)
+                    row.setdefault("source_track", linked.get("source_track") or "")
+                    row.setdefault("redacted_snippet", linked.get("redacted_snippet") or "")
+            for rel_fid in row.get("related_finding_ids") or []:
+                if rel_fid:
+                    covered_findings.add(str(rel_fid))
+            if _meets_triage_threshold(row):
+                merged.append(row)
+
+        for f in self._audits:
+            fid = str(f.get("id") or "")
+            if fid and fid in covered_findings:
+                continue
+            rid = str(f.get("repo_id") or "")
+            rule = str(f.get("advisory_id") or f.get("rule_id") or "")
+            candidate = {
+                "_kind": "finding",
+                "id": fid,
+                "finding_id": fid,
+                "job_type": "",
+                "source_track": str(f.get("source_track") or ""),
+                "status": "OPEN",
+                "triage_verdict": "",
+                "severity": str(f.get("severity") or ""),
+                "kev_listed": bool(f.get("kev_listed", False)),
+                "is_malware": bool(f.get("is_malware", False) or rule.upper().startswith("MAL-")),
+                "repo_id": rid,
+                "repo_slug": self._repo_slug_for(rid),
+                "advisory_id": rule,
+                "rule_id": rule,
+                "title": str(f.get("title") or ""),
+                "summary": str(f.get("description") or ""),
+                "file_path": str(f.get("file_path") or ""),
+                "line_number": int(f.get("line_number") or 0),
+                "manifest_path": str(f.get("file_path") or ""),
+                "redacted_snippet": str(f.get("redacted_snippet") or ""),
+                "commit_sha": str(f.get("commit_sha") or ""),
+                "attempts": 0,
+                "max_attempts": 0,
+                "outcome": {},
+                "created_at": f.get("created_at"),
+                "updated_at": f.get("updated_at") or f.get("created_at"),
+            }
+            if _meets_triage_threshold(candidate):
+                merged.append(candidate)
+
+        def _sort_key(item: dict[str, Any]) -> tuple[int, int, int, str, str]:
+            st = str(item.get("status") or "").upper()
+            vd = str(item.get("triage_verdict") or "").upper()
+            has_fx = self._resolve_fix_for_triage_item(item) is not None
+            emergency_rank = 0 if (item.get("is_malware") or item.get("kev_listed")) else 1
+            sev_rank = SEVERITY_ORDER.get(str(item.get("severity") or "").upper(), 9)
+            if st == "RUNNING":
+                bucket = 0
+            elif st == "QUEUED":
+                bucket = 1
+            elif vd == "AFFECTED" or has_fx:
+                bucket = 2
+            elif st in {"FAILED", "DEAD_LETTER"}:
+                bucket = 3
+            elif st == "OPEN":
+                bucket = 4
+            elif vd == "NOT_AFFECTED":
+                bucket = 5
+            else:
+                bucket = 6
+            return (
+                bucket,
+                emergency_rank,
+                sev_rank,
+                str(item.get("updated_at") or ""),
+                str(item.get("id") or ""),
+            )
+
+        merged.sort(key=_sort_key)
+        self._unified_triage = merged
+        return merged
+
+    def _render_repos_table(self) -> None:
+        selected_id, prev_row, prev_scroll_y, prev_scroll_x = self._capture_selection("repos")
+        tbl = self._prepare_table_for_rows("repos")
+
+        pal = self._pal
+        shown: list[dict[str, Any]] = []
+        for r in self._repos:
+            bl = r.get("latest_baseline") or {}
+            if not self._matches_filter(
+                r.get("github_slug"), r.get("default_branch"), r.get("auto_pr_mode"), bl.get("status")
+            ):
+                continue
+            shown.append(r)
+            has_auto_pr_app = bool(r.get("rollout_installation_id"))
+            mode = str(r.get("auto_pr_mode") or "observe").lower()
+            if not has_auto_pr_app:
+                if mode == "observe":
+                    auto_pr_cell = _cell_text("○ Set up Auto-PR ▸", 24, style=pal.ochre)
+                else:
+                    auto_pr_cell = _cell_text("⚠ Connect GitHub ▸", 24, style=f"bold {pal.ochre}")
+            elif mode == "safe_deps":
+                auto_pr_cell = _cell_text("● Safe deps ▸", 24, style=pal.emerald)
+            elif mode == "full":
+                auto_pr_cell = _cell_text("● Full fixes ▸", 24, style=pal.emerald)
+            else:
+                auto_pr_cell = _cell_text("○ Off (observe) ▸", 24, style=pal.ink_muted)
+            if bl:
+                st = str(bl.get("status") or "").upper()
+                bl_style = pal.emerald if st in {"PASSED", "OK", "TESTS_PASSED"} else (pal.clay if "FAIL" in st else pal.ochre)
+                bl_cell = _cell_text(f"{bl.get('status')} ({bl.get('duration_ms', 0)}ms)", 22, style=bl_style)
+            else:
+                bl_cell = _cell_text("Unchecked", 22, style=pal.ink_muted)
+            tbl.add_row(
+                _cell_text(r.get("github_slug") or "-", 30),
+                _cell_text(r.get("default_branch") or "-", 12),
+                auto_pr_cell,
+                bl_cell,
+                _cell_text(relative_time(r.get("updated_at") or r.get("created_at")), 10),
+            )
+
+        self._restore_selection(
+            "repos",
+            tbl,
+            shown,
+            selected_id=selected_id,
+            prev_row=prev_row,
+            prev_scroll_y=prev_scroll_y,
+            prev_scroll_x=prev_scroll_x,
+        )
+
+    def _render_advisories_table(self) -> None:
+        selected_id, prev_row, prev_scroll_y, prev_scroll_x = self._capture_selection("advisories")
+        tbl = self._prepare_table_for_rows("advisories")
+
+        shown: list[dict[str, Any]] = []
+        for adv in self._advisories:
+            ref = str(adv.get("advisory_ref") or adv.get("ghsa_id") or adv.get("cve_id") or adv.get("external_id") or "-")
+            pkg = f"{adv.get('ecosystem')}:{adv.get('package_name')}" if adv.get("ecosystem") else str(adv.get("package_name") or "-")
+            matched_slugs = " ".join(m.get("repo_slug", "") for m in (adv.get("matched_repos") or []))
+            if not self._matches_filter(
+                adv.get("severity"),
+                adv.get("source"),
+                "kev" if adv.get("kev_listed") else "",
+                "malware" if adv.get("is_malware") else "",
+                ref,
+                adv.get("cve_id"),
+                pkg,
+                adv.get("title"),
+                adv.get("stack_status"),
+                matched_slugs,
+            ):
+                continue
+            shown.append(adv)
+            fix_txt = f"fix {adv['fixed_version']}" if adv.get("fixed_version") else str(adv.get("affected_range") or "-")
+            tbl.add_row(
+                format_severity_chip(adv.get("severity"), on_dark=self._dark_mode),
+                format_stack_match(int(adv.get("matched_count") or 0), on_dark=self._dark_mode),
+                format_advisory_source(
+                    adv.get("source"),
+                    kev_listed=bool(adv.get("kev_listed")),
+                    is_malware=bool(adv.get("is_malware")),
+                    on_dark=self._dark_mode,
+                ),
+                _cell_text(ref, 20),
+                _cell_text(pkg, 24),
+                _cell_text(fix_txt, 16),
+                _cell_text(relative_time(adv.get("updated_at") or adv.get("published_at")), 8),
+            )
+
+        self._restore_selection(
+            "advisories",
+            tbl,
+            shown,
+            selected_id=selected_id,
+            prev_row=prev_row,
+            prev_scroll_y=prev_scroll_y,
+            prev_scroll_x=prev_scroll_x,
+        )
+
+    def _render_triage_table(self) -> None:
+        selected_id, prev_row, prev_scroll_y, prev_scroll_x = self._capture_selection("triage")
+        tbl = self._prepare_table_for_rows("triage")
+
+        items = self._build_unified_triage_items()
+        shown: list[dict[str, Any]] = []
+        for item in items:
+            target = " ".join(format_triage_target(item).split())
+            stage_lbl = (
+                format_job_stage(str(item.get("job_type") or ""))
+                if item.get("job_type")
+                else format_track_label(str(item.get("source_track") or ""))
+            )
+            fx = self._resolve_fix_for_triage_item(item)
+            in_pipe, pipe_lbl, _pipe_reason = classify_triage_pipeline(item, has_fix=bool(fx))
+            if not self._matches_filter(
+                item.get("status"),
+                item.get("triage_verdict"),
+                item.get("job_type"),
+                item.get("source_track"),
+                stage_lbl,
+                "in pipeline" if in_pipe else "manual",
+                pipe_lbl,
+                item.get("severity"),
+                "kev" if item.get("kev_listed") else "",
+                "malware" if item.get("is_malware") else "",
+                item.get("repo_slug"),
+                target,
+                item.get("file_path"),
+                item.get("triage_reasoning"),
+                item.get("last_error"),
+                fx.get("validation_status") if fx else "",
+            ):
+                continue
+            shown.append(item)
+            if fx:
+                fix_cell = format_fix_progress(fx.get("validation_status"), has_fix=True, on_dark=self._dark_mode)
+            elif in_pipe:
+                st_up = str(item.get("status") or "").upper()
+                pipe_style = (
+                    f"bold {self._pal.clay}"
+                    if st_up in {"FAILED", "DEAD_LETTER"}
+                    else (f"bold {self._pal.ochre}" if st_up == "RUNNING" else self._pal.emerald)
+                )
+                fix_cell = _cell_text(pipe_lbl, 17, style=pipe_style)
+            elif item.get("_kind") == "finding":
+                fix_cell = _cell_text(pipe_lbl, 17, style=self._pal.ink_muted)
+            else:
+                fix_cell = _cell_text(pipe_lbl, 17, style=self._pal.ink_faint)
+            target_cell = Text(no_wrap=True, overflow="ellipsis")
+            flags = format_threat_flags(
+                kev_listed=bool(item.get("kev_listed")),
+                is_malware=bool(item.get("is_malware")),
+            )
+            if len(flags) > 0:
+                target_cell.append_text(flags)
+                target_cell.append(" ")
+                avail = max(4, 26 - len(flags.plain) - 1)
+            else:
+                avail = 26
+            target_part = target if len(target) <= avail else target[: max(1, avail - 1)] + "…"
+            target_cell.append(target_part)
+            tbl.add_row(
+                format_triage_state(
+                    item.get("status"),
+                    item.get("triage_verdict"),
+                    in_pipeline=in_pipe,
+                    has_fix=bool(fx),
+                    on_dark=self._dark_mode,
+                ),
+                _cell_text(stage_lbl, 12),
+                format_severity_chip(item.get("severity"), on_dark=self._dark_mode),
+                _cell_text(item.get("repo_slug") or "-", 22),
+                target_cell,
+                fix_cell,
+                _cell_text(relative_time(item.get("updated_at") or item.get("created_at")), 8),
+            )
+
+        self._restore_selection(
+            "triage",
+            tbl,
+            shown,
+            selected_id=selected_id,
+            prev_row=prev_row,
+            prev_scroll_y=prev_scroll_y,
+            prev_scroll_x=prev_scroll_x,
+        )
+
+    def _render_fixes_table(self) -> None:
+        selected_id, prev_row, prev_scroll_y, prev_scroll_x = self._capture_selection("fixes")
+        tbl = self._prepare_table_for_rows("fixes")
+
+        shown: list[dict[str, Any]] = []
+        for fx in self._fixes:
+            slug = self._repo_slug_for(fx.get("repo_id"))
+            if not self._matches_filter(
+                fx.get("id"),
+                fx.get("severity"),
+                fx.get("validation_status"),
+                fx.get("review_status"),
+                fx.get("resolution_status"),
+                slug,
+                fx.get("title"),
+                fx.get("advisory_id"),
+            ):
+                continue
+            shown.append(fx)
+            tbl.add_row(
+                _cell_text(str(fx.get("id") or "-")[:10], 10),
+                format_severity_chip(fx.get("severity"), on_dark=self._dark_mode),
+                format_fix_progress(fx.get("validation_status"), on_dark=self._dark_mode),
+                format_review_status(fx.get("review_status"), on_dark=self._dark_mode),
+                _cell_text(fx.get("resolution_status") or "-", 11),
+                _cell_text(slug, 22),
+                _cell_text(fx.get("title") or "-", 32),
+            )
+
+        self._restore_selection(
+            "fixes",
+            tbl,
+            shown,
+            selected_id=selected_id,
+            prev_row=prev_row,
+            prev_scroll_y=prev_scroll_y,
+            prev_scroll_x=prev_scroll_x,
+        )
+
+    def _render_prs_table(self) -> None:
+        selected_id, prev_row, prev_scroll_y, prev_scroll_x = self._capture_selection("prs")
+        tbl = self._prepare_table_for_rows("prs")
+
+        shown: list[dict[str, Any]] = []
+        for p in self._prs:
+            slug = self._repo_slug_for(p.get("repo_id"))
+            if not self._matches_filter(
+                p.get("pr_number"), slug, p.get("branch_name"), p.get("status"), p.get("pr_url")
+            ):
+                continue
+            shown.append(p)
+            st = str(p.get("status") or "-")
+            st_style = self._pal.emerald if st.lower() in {"open", "merged"} else self._pal.ink_muted
+            tbl.add_row(
+                _cell_text(f"#{p.get('pr_number', '-')}", 8),
+                _cell_text(slug, 24),
+                _cell_text(p.get("branch_name") or "-", 26),
+                _cell_text(st, 10, style=st_style),
+                _cell_text(p.get("pr_url") or "-", 46),
+            )
+
+        self._restore_selection(
+            "prs",
+            tbl,
+            shown,
+            selected_id=selected_id,
+            prev_row=prev_row,
+            prev_scroll_y=prev_scroll_y,
+            prev_scroll_x=prev_scroll_x,
+        )
+
+    # ------------------------------------------------------------------
+    # Header, Ribbon, Card Chrome & Split Detail Panes
+    # ------------------------------------------------------------------
+
+    def _has_triage_pagination(self) -> bool:
+        return bool(
+            self._triage_truncated
+            or self._triage_offset > 0
+            or self._audits_truncated
+            or self._audits_offset > 0
+        )
+
+    def _update_nav_tabs(self) -> None:
+        local_triage = len(self._unified_triage) if self._unified_triage else (len(self._triage) + len(self._audits))
+        triage_badge = (
+            max(local_triage, self._triage_total_count + self._audits_total_count)
+            if self._has_triage_pagination()
+            else local_triage
+        )
+        counts = {
+            "repos": len(self._repos),
+            "advisories": len(self._advisories),
+            "triage": triage_badge,
+            "fixes": len(self._fixes),
+            "prs": len(self._prs),
+        }
+        for key, _num, _label in _TAB_META:
+            self.query_one(f"#nav-{key}", NavTab).set_state(
+                count=counts[key], active=(key == self._active_tab), dark=self._dark_mode
+            )
+
+    def _update_top_status(self) -> None:
+        t = Text()
+        tenant = self._session.get("tenant") if isinstance(self._session, dict) else None
+        if isinstance(tenant, dict) and (tenant.get("name") or tenant.get("slug")):
+            ws_name = str(tenant.get("name") or tenant.get("slug"))
+            role = self._session.get("role") or ""
+            t.append(ws_name, style=f"bold {INV_TEXT}")
+            if role:
+                t.append(f" ({role})", style=INV_MUTED)
+            t.append("  ", style=INV_MUTED)
+        killed = bool(self._session.get("rollout_kill_switch_effective")) if isinstance(self._session, dict) else False
+        session_rollout_connected = (
+            self._session.get("rollout_app_connected") if isinstance(self._session, dict) else None
+        )
+        session_rollout_repos = (
+            self._session.get("rollout_repos_count") if isinstance(self._session, dict) else None
+        )
+        if session_rollout_connected is not None:
+            rollout_app_connected = bool(session_rollout_connected)
+            rollout_repos_count = int(session_rollout_repos or 0)
+        else:
+            rollout_repos_count = sum(1 for r in self._repos if r.get("rollout_installation_id"))
+            rollout_app_connected = rollout_repos_count > 0
+
+        if killed:
+            t.append("● ", style=CLAY)
+            t.append("Auto-PR paused", style=CLAY)
+        elif not rollout_app_connected:
+            t.append("○ ", style=INV_MUTED)
+            t.append("Auto-PR not connected", style=INV_MUTED)
+        elif rollout_repos_count == 0:
+            t.append("○ ", style=INV_MUTED)
+            t.append("Auto-PR off (0 repos)", style=INV_MUTED)
+        else:
+            t.append("● ", style=EMERALD_DARK)
+            t.append("Auto-PR live", style=INV_TEXT)
+        self.query_one("#top-status", Static).update(t)
+
+    def _render_summary_ribbon(self) -> None:
+        pal = self._pal
+        t = Text()
+        tab = self._active_tab
+        if tab == "advisories":
+            c = self._advisories_counts
+            total = c.get("total", len(self._advisories))
+            matched = c.get("matched", sum(1 for a in self._advisories if a.get("matched_count")))
+            crit = c.get("critical", sum(1 for a in self._advisories if a.get("severity") == "CRITICAL"))
+            high = c.get("high", sum(1 for a in self._advisories if a.get("severity") == "HIGH"))
+            kev_n = c.get("kev", sum(1 for a in self._advisories if a.get("kev_listed")))
+            mal_n = c.get("malware", sum(1 for a in self._advisories if a.get("is_malware")))
+            t.append(f"{total} advisories", style=f"bold {pal.ink}")
+            t.append("  ·  ", style=pal.ink_faint)
+            t.append("■ ", style=pal.clay)
+            t.append(f"{matched} in stack", style=pal.clay if matched else pal.ink_muted)
+            t.append("  ", style=pal.ink_faint)
+            t.append("■ ", style=pal.clay)
+            t.append(f"{crit} critical", style=pal.clay if crit else pal.ink_muted)
+            t.append("  ", style=pal.ink_faint)
+            t.append("■ ", style=pal.ochre)
+            t.append(f"{high} high", style=pal.ochre if high else pal.ink_muted)
+            if kev_n:
+                t.append("  ", style=pal.ink_faint)
+                t.append(f"■ {kev_n} KEV", style=f"bold {pal.clay}")
+            if mal_n:
+                t.append("  ", style=pal.ink_faint)
+                t.append(f"■ {mal_n} malware", style=f"bold {pal.clay}")
+        elif tab == "triage":
+            items = self._unified_triage
+            if self._has_triage_pagination():
+                c = self._triage_counts
+                total = max(len(items), self._triage_total_count + self._audits_total_count)
+                running = int(c.get("running", 0))
+                queued = int(c.get("queued", 0))
+                not_aff = int(c.get("not_affected", 0))
+                failed = int(c.get("failed", 0)) + int(c.get("dead_letter", 0))
+                in_pipe = max(0, self._triage_total_count - not_aff)
+                manual_n = self._audits_total_count
+            else:
+                total = len(items)
+                running = sum(1 for i in items if i.get("status") == "RUNNING")
+                queued = sum(1 for i in items if i.get("status") == "QUEUED")
+                in_pipe = 0
+                manual_n = 0
+                for i in items:
+                    has_fx = self._resolve_fix_for_triage_item(i) is not None
+                    ip, _, _ = classify_triage_pipeline(i, has_fix=has_fx)
+                    if ip:
+                        in_pipe += 1
+                    elif i.get("_kind") == "finding":
+                        manual_n += 1
+                not_aff = sum(1 for i in items if i.get("triage_verdict") == "NOT_AFFECTED")
+                failed = sum(1 for i in items if i.get("status") in {"FAILED", "DEAD_LETTER"})
+            t.append(f"{total} in triage", style=f"bold {pal.ink}")
+            t.append("  ·  ", style=pal.ink_faint)
+            t.append("● ", style=pal.emerald if in_pipe else pal.ink_muted)
+            t.append(
+                f"{in_pipe} in pipeline",
+                style=f"bold {pal.emerald}" if in_pipe else pal.ink_muted,
+            )
+            if running or queued:
+                t.append(f" ({running} running, {queued} queued)", style=pal.ochre if running else pal.ink_muted)
+            t.append("  ", style=pal.ink_faint)
+            t.append("○ ", style=pal.ochre if manual_n else pal.ink_muted)
+            t.append(f"{manual_n} manual", style=pal.ochre if manual_n else pal.ink_muted)
+            t.append("  ", style=pal.ink_faint)
+            t.append("✓ ", style=pal.emerald)
+            t.append(f"{not_aff} not affected", style=pal.emerald if not_aff else pal.ink_muted)
+            if failed:
+                t.append("  ", style=pal.ink_faint)
+                t.append(f"✗ {failed} failed", style=f"bold {pal.clay}")
+        elif tab == "repos":
+            used, max_r = self._repo_quota
+            auto_pr_n = sum(1 for r in self._repos if r.get("rollout_installation_id"))
+            quota_str = f"{used} / {max_r} repos" if max_r is not None else f"{len(self._repos)} repos"
+            t.append(quota_str, style=f"bold {pal.ink}")
+            t.append("   ·   ", style=pal.ink_faint)
+            t.append("● ", style=pal.emerald)
+            t.append(f"{auto_pr_n} Auto-PR connected", style=pal.emerald if auto_pr_n else pal.ink_muted)
+            t.append("   ", style=pal.ink_faint)
+            t.append("○ ", style=pal.ink_muted)
+            t.append(f"{max(0, len(self._repos) - auto_pr_n)} read-only", style=pal.ink_muted)
+        elif tab == "fixes":
+            tested = sum(1 for fx in self._fixes if fx.get("validation_status") == "TESTS_PASSED")
+            unrev = sum(1 for fx in self._fixes if fx.get("review_status") == "UNREVIEWED")
+            appr = sum(1 for fx in self._fixes if fx.get("review_status") == "APPROVED")
+            t.append(f"{len(self._fixes)} fixes", style=f"bold {pal.ink}")
+            t.append("   ·   ", style=pal.ink_faint)
+            t.append("●●●● ", style=pal.emerald)
+            t.append(f"{tested} tested", style=pal.emerald if tested else pal.ink_muted)
+            t.append("   ", style=pal.ink_faint)
+            t.append("○ ", style=pal.ochre)
+            t.append(f"{unrev} unreviewed", style=pal.ochre if unrev else pal.ink_muted)
+            t.append("   ", style=pal.ink_faint)
+            t.append("● ", style=pal.emerald)
+            t.append(f"{appr} approved", style=pal.ink_muted)
+        else:
+            open_n = sum(1 for p in self._prs if str(p.get("status") or "").lower() == "open")
+            t.append(f"{len(self._prs)} pull requests", style=f"bold {pal.ink}")
+            t.append("   ·   ", style=pal.ink_faint)
+            t.append("● ", style=pal.emerald)
+            t.append(f"{open_n} open", style=pal.emerald if open_n else pal.ink_muted)
+
+        if self._filter_query.strip():
+            t.append("  ·  ", style=pal.ink_faint)
+            t.append(f"filter: {self._filter_query.strip()}", style=f"bold {pal.emerald}")
+
+        self.query_one("#ribbon-kpis", Static).update(t)
+
+    def _update_table_chrome(self) -> None:
+        card = self.query_one("#ledger-table-card", Vertical)
+        tab = self._active_tab
+        tenant = self._session.get("tenant") if isinstance(self._session, dict) else None
+        ws_sub = "ordered by workspace"
+        if isinstance(tenant, dict) and (tenant.get("name") or tenant.get("slug")):
+            ws_name = str(tenant.get("name") or tenant.get("slug"))
+            ws_slug = str(tenant.get("slug") or "")
+            ws_sub = f"workspace: {ws_name} ({ws_slug})" if ws_slug and ws_slug != ws_name else f"workspace: {ws_name}"
+        triage_sub = "medium+ · KEV & Malware prioritized"
+        if self._audits_severity_filter:
+            triage_sub = f"severity: {self._audits_severity_filter} (v cycle)"
+        has_more_pages = self._has_triage_pagination()
+        if has_more_pages:
+            page_no = max(
+                (self._triage_offset // max(1, self._triage_limit)) + 1,
+                (self._audits_offset // max(1, self._audits_limit)) + 1,
+            )
+            total_pages = max(
+                1,
+                (self._triage_total_count + self._triage_limit - 1) // max(1, self._triage_limit),
+                (self._audits_total_count + self._audits_limit - 1) // max(1, self._audits_limit),
+            )
+            triage_sub = f"{triage_sub} · page {page_no}/{total_pages} ([ / ])"
+        titles = {
+            "repos": ("■ Connected repositories", ws_sub),
+            "advisories": ("■ Global threat advisories", "all severities · GHSA, Malware, OSV + CISA KEV"),
+            "triage": ("■ Triage & repo findings", triage_sub),
+            "fixes": ("■ Verified security fixes", "sandbox validated"),
+            "prs": ("■ Auto-PR pull requests", "Auto-PR GitHub App"),
+        }
+        title, sub = titles[tab]
+        if self._filter_query.strip():
+            sub = f"filter: {self._filter_query.strip()} · {sub}"
+        card.border_title = title
+        card.border_subtitle = sub
+
+        tbl = self.query_one(_TAB_TABLE_IDS[tab], DataTable)
+        rows = self._shown_rows[tab]
+        idx = (tbl.cursor_row + 1) if rows and tbl.cursor_row is not None else 0
+        footer_left = f"row {idx} of {len(rows)}"
+        if tab == "triage" and has_more_pages:
+            footer_left = (
+                f"{footer_left} · total {self._triage_total_count} jobs, {self._audits_total_count} manual"
+            )
+        self.query_one("#table-footer-left", Static).update(footer_left)
+        self.query_one("#table-footer-right", Static).update(self._build_table_footer_right(tab, rows))
+
+    def _build_table_footer_right(self, tab: str, rows: list[dict[str, Any]]) -> str:
+        if tab == "advisories":
+            srcs: dict[str, int] = {}
+            for r in rows:
+                s = str(r.get("source") or "feed").upper()
+                srcs[s] = srcs.get(s, 0) + 1
+            return "  ·  ".join(f"{k} {v}" for k, v in srcs.items()) or "awaiting global advisories"
+        if tab == "triage":
+            stages: dict[str, int] = {}
+            for r in rows:
+                lbl = (
+                    format_job_stage(str(r.get("job_type") or ""))
+                    if r.get("job_type")
+                    else format_track_label(str(r.get("source_track") or ""))
+                )
+                stages[lbl] = stages.get(lbl, 0) + 1
+            return "  ·  ".join(f"{k} {v}" for k, v in stages.items()) or "triage queue idle"
+        if tab == "repos":
+            modes: dict[str, int] = {}
+            for r in rows:
+                m = str(r.get("auto_pr_mode") or "observe")
+                modes[m] = modes.get(m, 0) + 1
+            return "  ·  ".join(f"{k} {v}" for k, v in modes.items()) or "no repositories connected"
+        if tab == "fixes":
+            tested = sum(1 for r in rows if r.get("validation_status") == "TESTS_PASSED")
+            return f"tests passed {tested} of {len(rows)}" if rows else "no fixes yet"
+        return f"{len(rows)} Auto-PR(s)" if rows else "no Auto-PRs yet"
+
+    def _selected_record(self) -> dict[str, Any] | None:
+        tab = self._active_tab
+        rows = self._shown_rows[tab]
+        if not rows:
+            return None
+        tbl = self.query_one(_TAB_TABLE_IDS[tab], DataTable)
+        row_idx = tbl.cursor_row if tbl.cursor_row is not None else 0
+        if 0 <= row_idx < len(rows):
+            return rows[row_idx]
+        return rows[0]
+
+    def _render_detail_panes(self) -> None:
+        left_card = self.query_one("#detail-left", VerticalScroll)
+        right_card = self.query_one("#detail-right", VerticalScroll)
+        left_body = self.query_one("#detail-left-body", Static)
+        right_body = self.query_one("#detail-right-body", Static)
+
+        rec = self._selected_record()
+        tab = self._active_tab
+        if not rec:
+            empty_titles = {
+                "repos": ("■ Repository", "■ Sandbox baseline"),
+                "advisories": ("■ Advisory", "■ Stack impact & advisory details"),
+                "triage": ("■ Triage entry", "■ Stage-1 decision & verified fix"),
+                "fixes": ("■ Fix summary", "■ Verified patch diff"),
+                "prs": ("■ Auto-PR pull request", "■ Linked fix & diff"),
+            }
+            lt, rt = empty_titles[tab]
+            left_card.border_title = lt
+            left_card.border_subtitle = ""
+            right_card.border_title = rt
+            right_card.border_subtitle = ""
+            if tab == "advisories":
+                empty_msg = "Awaiting global GHSA / OSV threat advisories. Press r to refresh."
+            elif tab == "triage":
+                empty_msg = "No triage jobs or open findings yet. Press F2 to scan a repo or 2 to view global Advisories."
+            elif tab == "repos":
+                empty_msg = "No repositories connected yet. Press c or + to connect GitHub repositories."
+            else:
+                empty_msg = "Select a row to inspect details, or press r to refresh."
+            left_body.update(Text(empty_msg, style=self._pal.ink_muted))
+            right_body.update(Text("No item selected.", style=self._pal.ink_muted))
+            return
+
+        if tab == "advisories":
+            self._render_advisory_details(rec, left_card, right_card, left_body, right_body)
+        elif tab == "triage":
+            self._render_triage_details(rec, left_card, right_card, left_body, right_body)
+        elif tab == "repos":
+            self._render_repo_details(rec, left_card, right_card, left_body, right_body)
+        elif tab == "fixes":
+            self._render_fix_details(rec, left_card, right_card, left_body, right_body)
+        else:
+            self._render_pr_details(rec, left_card, right_card, left_body, right_body)
+
+    def _render_advisory_details(
+        self,
+        adv: dict[str, Any],
+        left_card: VerticalScroll,
+        right_card: VerticalScroll,
+        left_body: Static,
+        right_body: Static,
+    ) -> None:
+        pal = self._pal
+        dark = self._dark_mode
+        ref = str(adv.get("advisory_ref") or adv.get("ghsa_id") or adv.get("cve_id") or adv.get("external_id") or "-")
+        matched = adv.get("matched_repos") or []
+
+        left_card.border_title = "■ Advisory"
+        left_card.border_subtitle = ref
+        lt = Text()
+        _kv_line(lt, "Severity", format_severity_chip(adv.get("severity"), on_dark=dark), pal=pal)
+        _kv_line(lt, "Stack", format_stack_match(len(matched), on_dark=dark), pal=pal)
+        _kv_line(
+            lt,
+            "Source",
+            format_advisory_source(
+                adv.get("source"),
+                kev_listed=bool(adv.get("kev_listed")),
+                is_malware=bool(adv.get("is_malware")),
+                on_dark=dark,
+            ),
+            pal=pal,
+        )
+        if adv.get("cve_id") and adv["cve_id"] != ref:
+            _kv_line(lt, "CVE", str(adv["cve_id"]), pal=pal)
+        eco = f"{adv['ecosystem']}:" if adv.get("ecosystem") else ""
+        _kv_line(lt, "Package", f"{eco}{adv.get('package_name') or '-'}", pal=pal, value_style=f"bold {pal.ink}")
+        _kv_line(lt, "Affected", str(adv.get("affected_range") or "-"), pal=pal)
+        _kv_line(lt, "Fixed in", str(adv.get("fixed_version") or "see advisory"), pal=pal, value_style=pal.emerald)
+        _kv_line(lt, "Updated", relative_time(adv.get("updated_at") or adv.get("published_at")), pal=pal)
+        left_body.update(lt)
+
+        right_card.border_title = "■ Stack impact & advisory details"
+        right_card.border_subtitle = f"{len(matched)} matched" if matched else "not in stack"
+        rt = Text()
+        if adv.get("is_malware"):
+            rt.append("■ CONFIRMED MALICIOUS PACKAGE (SUPPLY-CHAIN MALWARE)\n", style=f"bold {pal.clay}")
+        if adv.get("kev_listed"):
+            rt.append("■ CISA KEV — ACTIVELY EXPLOITED IN THE WILD (PRIORITY TRIAGE)\n", style=f"bold {pal.clay}")
+        if adv.get("is_malware") or adv.get("kev_listed"):
+            rt.append("\n")
+        if matched:
+            rt.append(f"■ AFFECTS {len(matched)} REPOSITORY(IES) IN YOUR WORKSPACE\n", style=f"bold {pal.clay}")
+            for m in matched[:5]:
+                rt.append(f"  • {m.get('repo_slug', '-')}", style=f"bold {pal.ink}")
+                ver = m.get("installed_version") or ""
+                mf = m.get("manifest_path") or ""
+                if ver:
+                    rt.append(f"  ({ver}", style=pal.ink_muted)
+                    rt.append(f" in {mf})" if mf else ")", style=pal.ink_muted)
+                rt.append("\n")
+            rt.append("Switch to Tab 3 (Triage) to watch Stage-1 triage & remediation.\n\n", style=pal.ink_muted)
+        else:
+            rt.append("○ Not present in your indexed workspace dependencies.\n\n", style=pal.ink_muted)
+        if adv.get("title"):
+            rt.append(f"{adv['title']}\n", style=f"bold {pal.ink}")
+        if adv.get("summary"):
+            rt.append(f"\n{str(adv['summary'])[:500]}", style=pal.ink_muted)
+        right_body.update(rt)
+
+    def _render_triage_details(
+        self,
+        item: dict[str, Any],
+        left_card: VerticalScroll,
+        right_card: VerticalScroll,
+        left_body: Static,
+        right_body: Static,
+    ) -> None:
+        pal = self._pal
+        dark = self._dark_mode
+        short_id = str(item.get("id") or "")[:8]
+        stage = (
+            format_job_stage(str(item.get("job_type") or ""))
+            if item.get("job_type")
+            else format_track_label(str(item.get("source_track") or ""))
+        )
+        fx = self._resolve_fix_for_triage_item(item)
+        in_pipe, pipe_lbl, pipe_reason = classify_triage_pipeline(item, has_fix=bool(fx))
+        left_card.border_title = "■ Finding" if item.get("_kind") == "finding" else "■ Triage entry"
+        left_card.border_subtitle = f"{stage} · {short_id}"
+
+        lt = Text()
+        _kv_line(
+            lt,
+            "State",
+            format_triage_state(
+                item.get("status"),
+                item.get("triage_verdict"),
+                in_pipeline=in_pipe,
+                has_fix=bool(fx),
+                on_dark=dark,
+            ),
+            pal=pal,
+        )
+        _kv_line(
+            lt,
+            "Pipeline",
+            Text(
+                f"● In remediation pipeline ({pipe_lbl})" if in_pipe else f"○ Not in pipeline ({pipe_lbl})",
+                style=pal.emerald if in_pipe else pal.ink_muted,
+            ),
+            pal=pal,
+        )
+        _kv_line(lt, "Repository", str(item.get("repo_slug") or "-"), pal=pal, value_style=f"bold {pal.ink}")
+        if item.get("advisory_id"):
+            _kv_line(lt, "Advisory", str(item["advisory_id"]), pal=pal)
+        flags = format_threat_flags(
+            kev_listed=bool(item.get("kev_listed")),
+            is_malware=bool(item.get("is_malware")),
+        )
+        if len(flags) > 0:
+            _kv_line(lt, "Alert", flags, pal=pal)
+        if item.get("package_name"):
+            eco = f"{item['ecosystem']}:" if item.get("ecosystem") else ""
+            ver = f"@{item['installed_version']}" if item.get("installed_version") else ""
+            rng = f"  ({item['affected_range']})" if item.get("affected_range") else ""
+            _kv_line(lt, "Package", f"{eco}{item['package_name']}{ver}{rng}", pal=pal)
+        if item.get("fixed_version"):
+            _kv_line(lt, "Fixed in", str(item["fixed_version"]), pal=pal, value_style=pal.emerald)
+        if item.get("file_path"):
+            loc = f"{item['file_path']}:{item['line_number']}" if item.get("line_number") else str(item["file_path"])
+            _kv_line(lt, "Location", loc, pal=pal)
+        elif item.get("manifest_path"):
+            _kv_line(lt, "Manifest", str(item["manifest_path"]), pal=pal)
+        if item.get("redacted_snippet"):
+            _kv_line(lt, "Snippet", str(item["redacted_snippet"])[:64], pal=pal)
+        if item.get("commit_sha"):
+            _kv_line(lt, "Commit", str(item["commit_sha"])[:12], pal=pal)
+        if item.get("trigger"):
+            _kv_line(lt, "Trigger", str(item["trigger"]).replace("_", " "), pal=pal)
+        if fx:
+            _kv_line(lt, "Review", format_review_status(fx.get("review_status"), on_dark=dark), pal=pal)
+        if item.get("_kind") != "finding":
+            _kv_line(
+                lt,
+                "Queue",
+                f"prio {item.get('priority', 50)} · try {item.get('attempts', 0)}/{item.get('max_attempts', 3)} · {relative_time(item.get('updated_at'))}",
+                pal=pal,
+            )
+        elif item.get("title"):
+            _kv_line(lt, "Title", str(item["title"])[:72], pal=pal)
+        left_body.update(lt)
+
+        verdict = str(item.get("triage_verdict") or "").upper()
+        status = str(item.get("status") or "").upper()
+
+        if fx:
+            right_card.border_title = "■ Verified fix & Stage-1 trace"
+            right_card.border_subtitle = f"fx_{str(fx.get('id') or '')[:8]}"
+            rt = Text()
+            rt.append_text(format_fix_checklist(fx.get("validation_status"), dark=dark))
+            if item.get("triage_reasoning"):
+                rt.append(f"\nTriage: {str(item['triage_reasoning'])[:180]}", style=pal.ink_muted)
+            elif fx.get("summary"):
+                rt.append(f"\n{str(fx['summary'])[:180]}", style=pal.ink_muted)
+            rt.append("\n\n")
+            rt.append_text(render_unified_diff(fx.get("diff_text"), max_lines=9, light_surface=not dark, dark_tui=dark))
+            right_body.update(rt)
+            return
+
+        right_card.border_title = "■ Stage-1 decision & pipeline trace"
+        right_card.border_subtitle = verdict or status
+
+        rt = Text()
+        if status == "RUNNING":
+            rt.append("● ACTIVE ON EU WORKER  ", style=f"bold {pal.ochre}")
+            rt.append("Evaluating reachability / executing air-gapped stage.\n", style=pal.ink_muted)
+        elif status == "QUEUED":
+            rt.append("○ QUEUED FOR TRIAGE  ", style=f"bold {pal.ink_muted}")
+            rt.append("Waiting for next available EU worker slot.\n", style=pal.ink_muted)
+        elif status == "OPEN":
+            rt.append("○ MANUAL REVIEW (NOT IN PIPELINE)  ", style=f"bold {pal.ochre}")
+            rt.append(f"{pipe_reason}\n", style=pal.ink_muted)
+        elif verdict == "AFFECTED":
+            rt.append("■ VERDICT: AFFECTED  ", style=f"bold {pal.clay}")
+            rt.append("Reachable / exploitable — routed into remediation.\n", style=pal.ink)
+        elif verdict == "NOT_AFFECTED":
+            rt.append("✓ VERDICT: NOT AFFECTED  ", style=f"bold {pal.emerald}")
+            rt.append("Dismissed after Stage-1 codebase triage.\n", style=pal.ink)
+        elif status in {"FAILED", "DEAD_LETTER"}:
+            rt.append(f"✗ {status}  ", style=f"bold {pal.clay}")
+            rt.append("Worker reported an error.\n", style=pal.ink_muted)
+        else:
+            rt.append("✓ STAGE COMPLETED\n", style=f"bold {pal.emerald}")
+
+        if item.get("triage_reasoning"):
+            rt.append("\nStage-1 reasoning\n", style=f"bold {pal.ink}")
+            rt.append(str(item["triage_reasoning"]), style=pal.ink)
+            rt.append("\n")
+
+        if item.get("last_error"):
+            rt.append("\nError\n", style=f"bold {pal.clay}")
+            rt.append(str(item["last_error"])[:400], style=pal.clay)
+            rt.append("\n")
+
+        outcome = item.get("outcome") if isinstance(item.get("outcome"), dict) else {}
+        if outcome:
+            rt.append("\nOutcome\n", style=f"bold {pal.ink}")
+            if outcome.get("fix_id"):
+                fx_id = str(outcome["fix_id"])
+                fx = self._fixes_by_id.get(fx_id)
+                rt.append(f"Fix: fx_{fx_id[:8]}  ", style=f"bold {pal.emerald}")
+                rt.append_text(
+                    format_fix_progress(
+                        outcome.get("validation_status") or (fx.get("validation_status") if fx else None),
+                        on_dark=dark,
+                    )
+                )
+                rt.append("\n")
+            if outcome.get("dependencies_indexed") is not None:
+                ecos = ", ".join(outcome.get("ecosystems") or []) or "none"
+                rt.append(
+                    f"Indexed {outcome['dependencies_indexed']} dependencies ({ecos}) · "
+                    f"fanned out {outcome.get('advisory_matches', 0)} CVE triage job(s)\n",
+                    style=pal.ink,
+                )
+            if outcome.get("tier1_findings") is not None:
+                rt.append(f"Detected {outcome['tier1_findings']} Tier-1 proactive finding(s)\n", style=pal.ink)
+            if outcome.get("code_audit_findings") is not None:
+                rt.append(
+                    f"Code audit: {outcome['code_audit_findings']} finding(s) · "
+                    f"{outcome.get('remediations_enqueued', 0)} remediation(s) queued\n",
+                    style=pal.ink,
+                )
+            if outcome.get("baseline_status"):
+                rt.append(
+                    f"Sandbox baseline: {outcome['baseline_status']} ({outcome.get('duration_ms', 0)}ms)\n",
+                    style=pal.ink,
+                )
+            if outcome.get("status") and not outcome.get("fix_id"):
+                rt.append(f"Result: {outcome['status']}\n", style=pal.ink_muted)
+        elif item.get("summary"):
+            rt.append("\nAdvisory summary\n", style=f"bold {pal.ink}")
+            rt.append(str(item["summary"])[:320], style=pal.ink_muted)
+
+        right_body.update(rt)
+
+    def _render_repo_details(
+        self,
+        r: dict[str, Any],
+        left_card: VerticalScroll,
+        right_card: VerticalScroll,
+        left_body: Static,
+        right_body: Static,
+    ) -> None:
+        pal = self._pal
+        slug = str(r.get("github_slug") or "-")
+        rid = str(r.get("id") or "")
+        left_card.border_title = "■ Repository"
+        left_card.border_subtitle = slug
+        lt = Text()
+        _kv_line(lt, "Slug", slug, pal=pal, value_style=f"bold {pal.ink}")
+        _kv_line(lt, "Branch", str(r.get("default_branch") or "-"), pal=pal)
+        _kv_line(lt, "Auto-PR", f"{r.get('auto_pr_mode', 'observe')} ({'draft' if r.get('auto_pr_draft') else 'ready'})", pal=pal)
+        _kv_line(
+            lt,
+            "GitHub Auto-PR",
+            Text("● Connected", style=pal.emerald)
+            if r.get("rollout_installation_id")
+            else Text("○ Not connected (read-only)", style=pal.ochre),
+            pal=pal,
+        )
+        open_n = sum(1 for f in self._audits if str(f.get("repo_id") or "") == rid)
+        triage_n = sum(1 for t in self._triage if str(t.get("repo_id") or "") == rid)
+        fix_n = sum(1 for fx in self._fixes if str(fx.get("repo_id") or "") == rid)
+        _kv_line(lt, "Activity", f"{open_n} open findings · {triage_n} triage jobs · {fix_n} fixes", pal=pal)
+        lt.append(
+            "\n\nClick AUTO-PR in the list above (or press p) to connect GitHub Auto-PR and configure rules.",
+            style=pal.ink_muted,
+        )
+        left_body.update(lt)
+
+        bl = r.get("latest_baseline") or {}
+        right_card.border_title = "■ Sandbox baseline & build plan"
+        right_card.border_subtitle = str(bl.get("status") or "unchecked")
+        rt = Text()
+        if bl:
+            _kv_line(rt, "Status", str(bl.get("status") or "-"), pal=pal, value_style=f"bold {pal.emerald}")
+            _kv_line(rt, "Ecosystem", str(bl.get("ecosystem") or "-"), pal=pal)
+            _kv_line(rt, "Duration", f"{bl.get('duration_ms', 0)} ms", pal=pal)
+            _kv_line(rt, "Commit", str(bl.get("commit_sha") or "-")[:12], pal=pal)
+            if bl.get("summary"):
+                rt.append(f"\n{str(bl['summary'])[:280]}", style=pal.ink_muted)
+        else:
+            rt.append(
+                "No offline gVisor sandbox baseline recorded yet.\n"
+                "Run `warden baseline <repo>` or press F2 to scan this repository.",
+                style=pal.ink_muted,
+            )
+        right_body.update(rt)
+
+    def _render_fix_details(
+        self,
+        fx: dict[str, Any],
+        left_card: VerticalScroll,
+        right_card: VerticalScroll,
+        left_body: Static,
+        right_body: Static,
+    ) -> None:
+        pal = self._pal
+        dark = self._dark_mode
+        fx_id = str(fx.get("id") or "")
+        left_card.border_title = "■ Fix summary"
+        left_card.border_subtitle = f"fx_{fx_id[:8]}"
+        lt = Text()
+        _kv_line(lt, "Severity", format_severity_chip(fx.get("severity"), on_dark=dark), pal=pal)
+        _kv_line(lt, "Repository", self._repo_slug_for(fx.get("repo_id")), pal=pal, value_style=f"bold {pal.ink}")
+        _kv_line(lt, "Advisory", str(fx.get("advisory_id") or "-"), pal=pal)
+        _kv_line(lt, "Review", format_review_status(fx.get("review_status"), on_dark=dark), pal=pal)
+        _kv_line(lt, "Resolution", str(fx.get("resolution_status") or "-"), pal=pal)
+        if fx.get("summary"):
+            lt.append(f"\n\n{str(fx['summary'])[:240]}", style=pal.ink_muted)
+        left_body.update(lt)
+
+        diff_text = str(fx.get("diff_text") or "")
+        right_card.border_title = "■ Verified patch diff"
+        right_card.border_subtitle = f"{len(diff_text.splitlines())} lines"
+        rt = Text()
+        rt.append_text(format_fix_checklist(fx.get("validation_status"), dark=dark))
+        rt.append("\n\n")
+        rt.append_text(render_unified_diff(diff_text, max_lines=10, light_surface=not dark, dark_tui=dark))
+        right_body.update(rt)
+
+    def _render_pr_details(
+        self,
+        p: dict[str, Any],
+        left_card: VerticalScroll,
+        right_card: VerticalScroll,
+        left_body: Static,
+        right_body: Static,
+    ) -> None:
+        pal = self._pal
+        dark = self._dark_mode
+        left_card.border_title = "■ Auto-PR pull request"
+        left_card.border_subtitle = f"PR #{p.get('pr_number', '-')}"
+        lt = Text()
+        _kv_line(lt, "Repository", self._repo_slug_for(p.get("repo_id")), pal=pal, value_style=f"bold {pal.ink}")
+        _kv_line(lt, "PR Number", f"#{p.get('pr_number', '-')}", pal=pal, value_style=f"bold {pal.emerald}")
+        _kv_line(lt, "Branch", str(p.get("branch_name") or "-"), pal=pal)
+        _kv_line(lt, "Status", str(p.get("status") or "-"), pal=pal)
+        _kv_line(lt, "URL", str(p.get("pr_url") or "-"), pal=pal)
+        left_body.update(lt)
+
+        fx = self._fixes_by_id.get(str(p.get("fix_id") or ""))
+        right_card.border_title = "■ Linked verified fix"
+        if fx:
+            right_card.border_subtitle = f"fx_{str(fx.get('id') or '')[:8]}"
+            rt = Text()
+            rt.append(f"{fx.get('title') or '-'}\n", style=f"bold {pal.ink}")
+            rt.append_text(format_fix_checklist(fx.get("validation_status"), dark=dark))
+            rt.append("\n\n")
+            rt.append_text(render_unified_diff(fx.get("diff_text"), max_lines=8, light_surface=not dark, dark_tui=dark))
+            right_body.update(rt)
+        else:
+            right_card.border_subtitle = ""
+            right_body.update(Text("No linked fix metadata loaded for this pull request.", style=pal.ink_muted))
+
+    # ------------------------------------------------------------------
+    # Navigation, Selection & Filtering Events
+    # ------------------------------------------------------------------
+
+    def switch_tab(self, tab_key: str) -> None:
+        if tab_key not in _TAB_TABLE_IDS:
+            return
+        self._active_tab = tab_key
+        self._update_nav_tabs()
+        self._sync_switcher_to_active_tab()
+        self._sync_action_bar_for_tab()
+        self._render_summary_ribbon()
+        self._update_table_chrome()
+        self._render_detail_panes()
+        if tab_key == "triage" and self._server_search_query() != self._last_triage_server_q:
+            self._triage_offset = 0
+            self._audits_offset = 0
+            self._trigger_triage_server_reload(immediate=True)
+        if not isinstance(self.focused, Input):
+            self.query_one(_TAB_TABLE_IDS[tab_key], DataTable).focus()
+
+    def action_tab_repos(self) -> None:
+        self.switch_tab("repos")
+
+    def action_tab_advisories(self) -> None:
+        self.switch_tab("advisories")
+
+    def action_tab_triage(self) -> None:
+        self.switch_tab("triage")
+
+    def action_tab_fixes(self) -> None:
+        self.switch_tab("fixes")
+
+    def action_tab_prs(self) -> None:
+        self.switch_tab("prs")
+
+    def action_cursor_down(self) -> None:
+        if not isinstance(self.focused, Input):
+            self.query_one(_TAB_TABLE_IDS[self._active_tab], DataTable).action_cursor_down()
+
+    def action_cursor_up(self) -> None:
+        if not isinstance(self.focused, Input):
+            self.query_one(_TAB_TABLE_IDS[self._active_tab], DataTable).action_cursor_up()
+
+    @on(DataTable.RowHighlighted)
+    def _on_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
+        expected_id = _TAB_TABLE_IDS[self._active_tab].lstrip("#")
+        if event.data_table.id == expected_id:
+            self._update_table_chrome()
+            self._render_detail_panes()
+
+    @on(DataTable.RowSelected)
+    def _on_row_selected(self, event: DataTable.RowSelected) -> None:
+        expected_id = _TAB_TABLE_IDS[self._active_tab].lstrip("#")
+        if event.data_table.id == expected_id:
+            self.action_show_detail()
+
+    def action_toggle_filter(self) -> None:
+        bar = self.query_one("#filter-bar", Horizontal)
+        inp = self.query_one("#filter-input", Input)
+        if bar.has_class("visible") and self.focused is inp:
+            self.action_clear_filter()
+            return
+        bar.add_class("visible")
+        inp.focus()
+
+    def action_cycle_audit_severity(self) -> None:
+        if self._active_tab != "triage":
+            return
+        order: tuple[str | None, ...] = (None, "CRITICAL", "HIGH", "MEDIUM", "LOW")
+        prev_sev = self._audits_severity_filter
+        cur_idx = order.index(prev_sev) if prev_sev in order else 0
+        self._audits_severity_filter = order[(cur_idx + 1) % len(order)]
+        self._audits_offset = 0
+        self._triage_offset = 0
+        lbl = self._audits_severity_filter or "ALL (MEDIUM+)"
+        self._set_toast(f"● Triage severity filter: {lbl}")
+        if prev_sev == "LOW" or self._audits_severity_filter == "LOW":
+            self._trigger_triage_server_reload(immediate=True)
+        else:
+            self.run_worker(self._load_audits(), exclusive=False, group="audits-page")
+
+    def action_next_audits_page(self) -> None:
+        if self._active_tab != "triage" or not (self._triage_truncated or self._audits_truncated):
+            return
+        self._triage_offset += self._triage_limit
+        self._audits_offset += self._audits_limit
+        self._trigger_triage_server_reload(immediate=True)
+
+    def action_prev_audits_page(self) -> None:
+        if self._active_tab != "triage":
+            return
+        if self._triage_offset <= 0 and self._audits_offset <= 0:
+            return
+        self._triage_offset = max(0, self._triage_offset - self._triage_limit)
+        self._audits_offset = max(0, self._audits_offset - self._audits_limit)
+        self._trigger_triage_server_reload(immediate=True)
+
+    def action_clear_filter(self) -> None:
+        bar = self.query_one("#filter-bar", Horizontal)
+        inp = self.query_one("#filter-input", Input)
+        had_filter = bool(self._filter_query or bar.has_class("visible"))
+        had_server_state = bool(
+            self._audits_severity_filter
+            or self._audits_offset > 0
+            or self._triage_offset > 0
+            or self._last_triage_server_q
+        )
+        if self._search_debounce_timer is not None:
+            self._search_debounce_timer.stop()
+            self._search_debounce_timer = None
+        self._filter_query = ""
+        inp.value = ""
+        bar.remove_class("visible")
+        if had_server_state:
+            self._audits_severity_filter = None
+            self._audits_offset = 0
+            self._triage_offset = 0
+            self._trigger_triage_server_reload(immediate=True)
+        if had_filter:
+            self._rerender_all_tables()
+            self.query_one(_TAB_TABLE_IDS[self._active_tab], DataTable).focus()
+
+    @on(Input.Changed, "#filter-input")
+    def _on_filter_changed(self, event: Input.Changed) -> None:
+        self._filter_query = event.value
+        self._rerender_all_tables()
+        if self._active_tab == "triage":
+            server_q = self._server_search_query()
+            if server_q != self._last_triage_server_q:
+                self._triage_offset = 0
+                self._audits_offset = 0
+                self._trigger_triage_server_reload(immediate=False)
+
+    @on(Input.Submitted, "#filter-input")
+    def _on_filter_submitted(self) -> None:
+        if self._active_tab == "triage" and self._server_search_query() != self._last_triage_server_q:
+            self._triage_offset = 0
+            self._audits_offset = 0
+            self._trigger_triage_server_reload(immediate=True)
+        self.query_one(_TAB_TABLE_IDS[self._active_tab], DataTable).focus()
+
+    def _rerender_all_tables(self) -> None:
+        self._render_repos_table()
+        self._render_advisories_table()
+        self._render_triage_table()
+        self._render_fixes_table()
+        self._render_prs_table()
+        self._render_summary_ribbon()
+        self._update_table_chrome()
+        self._render_detail_panes()
+
+    # ------------------------------------------------------------------
+    # Interactive F-Key Actions
+    # ------------------------------------------------------------------
+
+    def _set_toast(self, message: str, *, error: bool = False) -> None:
+        color = self._pal.clay if error else self._pal.emerald
+        self._status_toast = (message, color)
+        self.query_one("#action-status", Static).update(Text(message, style=f"bold {color}"))
+
+    def _resolve_selected_repo_id(self) -> tuple[str | None, str]:
+        rec = self._selected_record()
+        if not rec:
+            return None, ""
+        if self._active_tab == "repos":
+            return str(rec.get("id") or "") or None, str(rec.get("github_slug") or "")
+        if self._active_tab == "advisories":
+            matched = rec.get("matched_repos") or []
+            if matched:
+                first = matched[0]
+                return str(first.get("repo_id") or "") or None, str(first.get("repo_slug") or "")
+            return None, ""
+        rid = str(rec.get("repo_id") or "") or None
+        slug = str(rec.get("repo_slug") or "") or self._repo_slug_for(rid)
+        return rid, slug
+
+    def _resolve_selected_fix(self) -> dict[str, Any] | None:
+        rec = self._selected_record()
+        if not rec:
+            return None
+        if self._active_tab == "fixes":
+            return rec
+        if self._active_tab == "triage":
+            return self._resolve_fix_for_triage_item(rec)
+        if self._active_tab == "prs":
+            fx_id = str(rec.get("fix_id") or "")
+            return self._fixes_by_id.get(fx_id) if fx_id else None
+        return None
+
+    def action_help(self) -> None:
+        self.push_screen(HelpModal())
+
+    def action_show_detail(self) -> None:
+        rec = self._selected_record()
+        if not rec:
+            self._set_toast("No row selected.", error=True)
+            return
+        title, subtitle, body = self._build_full_detail_modal_content(self._active_tab, rec)
+        self.push_screen(DetailModal(title, subtitle, body))
+
+    def _build_full_detail_modal_content(self, tab: str, rec: dict[str, Any]) -> tuple[str, str, Text]:
+        pal = self._pal
+        dark = self._dark_mode
+        body = Text()
+        if tab == "advisories":
+            ref = str(rec.get("advisory_ref") or rec.get("external_id") or "-")
+            matched = rec.get("matched_repos") or []
+            _kv_line(body, "Severity", format_severity_chip(rec.get("severity"), on_dark=dark), pal=pal)
+            _kv_line(body, "Stack", format_stack_match(len(matched), on_dark=dark), pal=pal)
+            _kv_line(body, "Source", str(rec.get("source") or "-").upper(), pal=pal)
+            _kv_line(body, "Package", f"{rec.get('ecosystem', '')}:{rec.get('package_name', '-')}", pal=pal, value_style=f"bold {pal.ink}")
+            _kv_line(body, "Affected", str(rec.get("affected_range") or "-"), pal=pal)
+            _kv_line(body, "Fixed in", str(rec.get("fixed_version") or "-"), pal=pal, value_style=pal.emerald)
+            _kv_line(body, "Title", str(rec.get("title") or "-"), pal=pal)
+            if matched:
+                body.append("\n\nAffected Repositories in Workspace\n", style=f"bold {pal.clay}")
+                for m in matched:
+                    body.append(
+                        f"• {m.get('repo_slug', '-')}  ({m.get('installed_version', '')} in {m.get('manifest_path', '')})\n",
+                        style=pal.ink,
+                    )
+            if rec.get("summary"):
+                body.append("\n\nAdvisory Summary\n", style=f"bold {pal.ink}")
+                body.append(str(rec["summary"]), style=pal.ink_muted)
+            return f"Advisory · {ref}", str(rec.get("cve_id") or rec.get("ghsa_id") or ref), body
+
+        if tab == "triage":
+            stage = (
+                format_job_stage(str(rec.get("job_type") or ""))
+                if rec.get("job_type")
+                else format_track_label(str(rec.get("source_track") or ""))
+            )
+            title = f"Triage Entry · {stage}"
+            subtitle = str(rec.get("id") or "")
+            fx = self._resolve_fix_for_triage_item(rec)
+            _kv_line(body, "State", format_triage_state(rec.get("status"), rec.get("triage_verdict"), on_dark=dark), pal=pal)
+            _kv_line(body, "Repository", str(rec.get("repo_slug") or "-"), pal=pal, value_style=f"bold {pal.ink}")
+            _kv_line(body, "Advisory", str(rec.get("advisory_id") or "-"), pal=pal)
+            if rec.get("package_name"):
+                _kv_line(body, "Package", f"{rec.get('ecosystem', '')}:{rec.get('package_name', '-')}@{rec.get('installed_version', '')}", pal=pal)
+                _kv_line(body, "Range", f"{rec.get('affected_range') or '-'}  (fixed: {rec.get('fixed_version') or '-'})", pal=pal)
+            if rec.get("file_path"):
+                _kv_line(body, "Location", f"{rec.get('file_path')}:{rec.get('line_number') or ''}", pal=pal)
+            elif rec.get("manifest_path"):
+                _kv_line(body, "Manifest", str(rec.get("manifest_path") or "-"), pal=pal)
+            _kv_line(body, "Commit", str(rec.get("commit_sha") or "-"), pal=pal)
+            if rec.get("trigger"):
+                _kv_line(body, "Trigger", str(rec.get("trigger") or "-"), pal=pal)
+            if rec.get("triage_reasoning"):
+                body.append("\n\nStage-1 Triage Reasoning\n", style=f"bold {pal.ink}")
+                body.append(str(rec["triage_reasoning"]), style=pal.ink)
+            if rec.get("summary"):
+                body.append("\n\nSummary\n", style=f"bold {pal.ink}")
+                body.append(str(rec["summary"]), style=pal.ink_muted)
+            if rec.get("last_error"):
+                body.append("\n\nLast Error\n", style=f"bold {pal.clay}")
+                body.append(str(rec["last_error"]), style=pal.clay)
+            if fx:
+                body.append(f"\n\nVerified Fix ({fx.get('id')})\n", style=f"bold {pal.emerald}")
+                body.append_text(format_fix_checklist(fx.get("validation_status"), dark=dark))
+                body.append("\n\n")
+                body.append_text(render_unified_diff(fx.get("diff_text"), max_lines=None, light_surface=not dark, dark_tui=dark))
+            elif rec.get("outcome"):
+                body.append("\n\nOutcome JSON\n", style=f"bold {pal.ink}")
+                body.append(json.dumps(rec["outcome"], indent=2), style=pal.ink_muted)
+            return title, subtitle, body
+
+        if tab == "fixes":
+            _kv_line(body, "Title", str(rec.get("title") or "-"), pal=pal, value_style=f"bold {pal.ink}")
+            _kv_line(body, "Severity", format_severity_chip(rec.get("severity"), on_dark=dark), pal=pal)
+            _kv_line(body, "Repository", self._repo_slug_for(rec.get("repo_id")), pal=pal)
+            _kv_line(body, "Review", format_review_status(rec.get("review_status"), on_dark=dark), pal=pal)
+            _kv_line(body, "Resolution", str(rec.get("resolution_status") or "-"), pal=pal)
+            body.append("\n\n")
+            body.append_text(format_fix_checklist(rec.get("validation_status"), dark=dark))
+            if rec.get("summary"):
+                body.append("\n\nSummary\n", style=f"bold {pal.ink}")
+                body.append(str(rec["summary"]), style=pal.ink_muted)
+            body.append("\n\nFull Patch Diff\n", style=f"bold {pal.ink}")
+            body.append_text(render_unified_diff(rec.get("diff_text"), max_lines=None, light_surface=not dark, dark_tui=dark))
+            return "Verified Fix", str(rec.get("id") or ""), body
+
+        body.append(json.dumps(rec, indent=2), style=pal.ink)
+        return f"Detail · {tab.title()}", str(rec.get("id") or rec.get("pr_number") or ""), body
+
+    def action_scan_selected(self) -> None:
+        repo_id, slug = self._resolve_selected_repo_id()
+        if not repo_id:
+            self._set_toast("Select a repository or repo-scoped row to scan.", error=True)
+            return
+        self._set_toast(f"Queuing scan for {slug}…")
+        self.run_worker(self._do_scan(repo_id, slug))
+
+    async def _do_scan(self, repo_id: str, slug: str) -> None:
+        try:
+            res = await asyncio.to_thread(self.api.request, "POST", f"/v1/repos/{repo_id}/scan")
+            jobs = res.get("queued_job_ids") or []
+            self._set_toast(f"● Queued {len(jobs)} scan job(s) for {slug}")
+            self.action_refresh()
+        except Exception as exc:
+            self._set_toast(f"✗ Scan failed: {exc}", error=True)
+
+    def action_approve_selected(self) -> None:
+        fx = self._resolve_selected_fix()
+        if not fx or not fx.get("id"):
+            self._set_toast("No verified fix associated with selected row.", error=True)
+            return
+        self._set_toast(f"Approving fix {str(fx['id'])[:8]}…")
+        self.run_worker(self._do_review(str(fx["id"]), "APPROVED"))
+
+    def action_reject_selected(self) -> None:
+        fx = self._resolve_selected_fix()
+        if not fx or not fx.get("id"):
+            self._set_toast("No verified fix associated with selected row.", error=True)
+            return
+        self._set_toast(f"Rejecting fix {str(fx['id'])[:8]}…")
+        self.run_worker(self._do_review(str(fx["id"]), "REJECTED"))
+
+    async def _do_review(self, fix_id: str, status_val: str) -> None:
+        try:
+            await asyncio.to_thread(
+                self.api.request,
+                "POST",
+                f"/v1/fixes/{fix_id}/review",
+                json_body={"review_status": status_val, "notes": ""},
+            )
+            self._set_toast(f"✓ Fix {fix_id[:8]} -> {status_val}")
+            self.action_refresh()
+        except Exception as exc:
+            self._set_toast(f"✗ Review failed: {exc}", error=True)
+
+    def action_open_pr_selected(self) -> None:
+        fx = self._resolve_selected_fix()
+        if not fx or not fx.get("id"):
+            self._set_toast("No verified fix associated with selected row.", error=True)
+            return
+        slug = self._repo_slug_for(fx.get("repo_id"))
+
+        def _handle_choice(choice: str | None) -> None:
+            if choice in {"live", "dry_run"}:
+                dry = choice == "dry_run"
+                self._set_toast(f"{'Previewing' if dry else 'Opening'} PR for {slug}…")
+                self.run_worker(self._do_open_pr(str(fx["id"]), dry_run=dry))
+
+        self.push_screen(ConfirmPRModal(fx, slug), _handle_choice)
+
+    async def _do_open_pr(self, fix_id: str, *, dry_run: bool) -> None:
+        try:
+            res = await asyncio.to_thread(
+                self.api.request,
+                "POST",
+                f"/v1/fixes/{fix_id}/open-pr",
+                json_body={"dry_run": dry_run},
+            )
+            result = res.get("result") or {}
+            if dry_run:
+                self._set_toast(f"✓ Dry run OK for fix {fix_id[:8]}")
+            else:
+                pr_url = result.get("pr_url") or result.get("branch_name") or fix_id[:8]
+                self._set_toast(f"✓ Opened PR: {pr_url}")
+            self.action_refresh()
+        except Exception as exc:
+            self._set_toast(f"✗ Open PR failed: {exc}", error=True)
+
+    def action_export_sarif(self) -> None:
+        repo_id, slug = self._resolve_selected_repo_id()
+        if not repo_id:
+            self._set_toast("Select a repository or repo-scoped row to export SARIF.", error=True)
+            return
+        self._set_toast(f"Exporting SARIF 2.1.0 for {slug}…")
+        self.run_worker(self._do_export_sarif(repo_id, slug))
+
+    async def _do_export_sarif(self, repo_id: str, slug: str) -> None:
+        try:
+            sarif = await asyncio.to_thread(self.api.request, "GET", f"/v1/repos/{repo_id}/sarif")
+            safe_name = (slug or repo_id).replace("/", "-")
+            out_path = Path.cwd() / f"warden-{safe_name}.sarif.json"
+            await asyncio.to_thread(out_path.write_text, json.dumps(sarif, indent=2), encoding="utf-8")
+            self._set_toast(f"✓ Exported {out_path.name}")
+        except Exception as exc:
+            self._set_toast(f"✗ SARIF export failed: {exc}", error=True)
+
+    def open_auto_pr_for_row(self, row_idx: int) -> None:
+        rows = self._shown_rows.get("repos") or []
+        if not (0 <= row_idx < len(rows)):
+            return
+        self._open_auto_pr_wizard(rows[row_idx])
+
+    def _open_auto_pr_wizard(self, repo: dict[str, Any]) -> None:
+        if not repo or not repo.get("id"):
+            self._set_toast("Select a repository to configure Auto-PR.", error=True)
+            return
+        slug = str(repo.get("github_slug") or repo["id"])
+
+        def _handle_save(payload: dict[str, Any] | None) -> None:
+            if payload is None:
+                self.action_refresh()
+                return
+            self._set_toast(f"Updating Auto-PR rules for {slug}…")
+            self.run_worker(self._do_update_policy(str(repo["id"]), slug, payload))
+
+        self.push_screen(RepoPolicyModal(repo, api=self.api), _handle_save)
+
+    def action_policy_selected(self) -> None:
+        repo_id, _slug = self._resolve_selected_repo_id()
+        repo = self._repos_by_id.get(repo_id) if repo_id else None
+        if not repo and self._active_tab == "repos":
+            repo = self._selected_record()
+        if not repo or not repo.get("id"):
+            self._set_toast("Select a repository or repo-scoped row to configure Auto-PR.", error=True)
+            return
+        self._open_auto_pr_wizard(repo)
+
+    async def _do_update_policy(self, repo_id: str, slug: str, payload: dict[str, Any]) -> None:
+        try:
+            res = await asyncio.to_thread(
+                self.api.request,
+                "PATCH",
+                f"/v1/repos/{repo_id}/policy",
+                json_body=payload,
+            )
+            updated = res.get("repo") or payload
+            mode = updated.get("auto_pr_mode", payload.get("auto_pr_mode"))
+            draft_lbl = "draft" if updated.get("auto_pr_draft", payload.get("auto_pr_draft")) else "ready"
+            state_lbl = "" if updated.get("enabled", payload.get("enabled", True)) else " · paused"
+            self._set_toast(f"✓ Policy updated for {slug}: {mode} ({draft_lbl}{state_lbl})")
+            self.action_refresh()
+        except Exception as exc:
+            self._set_toast(f"✗ Policy update failed: {exc}", error=True)
+
+    def action_connect_repos(self, *, auto_start: str | None = None) -> None:
+        tenant = self._session.get("tenant") if isinstance(self._session, dict) else None
+        ws_label = (
+            str(tenant.get("name") or tenant.get("slug"))
+            if isinstance(tenant, dict) and (tenant.get("name") or tenant.get("slug"))
+            else "active workspace"
+        )
+        used, max_r = self._repo_quota
+        quota_label = f"{used} / {max_r} repos" if max_r is not None else f"{len(self._repos)} repos"
+
+        def _after_connect(did_connect: bool | None) -> None:
+            if did_connect:
+                self._set_toast("Refreshing connected repositories…")
+                self.action_refresh()
+
+        self.push_screen(
+            ConnectRepoModal(
+                self.api,
+                workspace_label=ws_label,
+                quota_label=quota_label,
+                auto_start=auto_start,
+                ignored_repos=list(self._ignored_repos),
+            ),
+            _after_connect,
+        )
+
+    def action_remove_repo_selected(self) -> None:
+        if self._active_tab != "repos":
+            return
+        repo = self._selected_record()
+        if not repo or not repo.get("id"):
+            self._set_toast("Select a repository to remove.", error=True)
+            return
+        role = str(self._session.get("role") or "").lower()
+        if role and role not in {"owner", "admin"}:
+            self._set_toast("Only workspace owners and admins can remove repositories.", error=True)
+            return
+        repo_id = str(repo["id"])
+        slug = str(repo.get("github_slug") or repo_id)
+
+        def _after_confirm(confirmed: bool | None) -> None:
+            if not confirmed:
+                return
+            self._set_toast(f"Removing {slug}…")
+            self.run_worker(self._do_remove_repo(repo_id, slug))
+
+        self.push_screen(RemoveRepoModal(repo, quota=self._repo_quota), _after_confirm)
+
+    async def _do_remove_repo(self, repo_id: str, slug: str) -> None:
+        try:
+            await asyncio.to_thread(self.api.request, "DELETE", f"/v1/repos/{repo_id}")
+            self._set_toast(f"✓ Removed {slug} (opted out of auto-sync)")
+            self.action_refresh()
+        except Exception as exc:
+            self._set_toast(f"✗ Remove failed for {slug}: {exc}", error=True)

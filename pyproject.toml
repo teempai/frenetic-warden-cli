@@ -1,0 +1,34 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "frenetic-warden-cli"
+dynamic = ["version"]
+description = "Thin stateless CLI and remote TUI for Frenetic Warden (api.freneticsecurity.com)"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "httpx>=0.28.0",
+    "keyring>=25.5.0",
+    "rich>=13.9.0",
+    "textual>=1.0.0",
+    "typer>=0.15.0",
+]
+
+[project.scripts]
+warden = "warden_platform.cli.app:main"
+
+[tool.hatch.version]
+path = "src/warden_platform/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/warden_platform"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "UP", "B"]
+ignore = ["E501", "B008"]

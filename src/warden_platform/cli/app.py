@@ -1,0 +1,1420 @@
+"""Thin stateless `warden` CLI for Frenetic Warden Platform (`api.freneticsecurity.com`).
+
+Zero local daemons, zero local containers, zero GitHub PATs, and zero model/API-key options.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+import webbrowser
+from pathlib import Path
+
+import typer
+from rich.console import Console
+
+from warden_platform.cli.client import TokenStore, WardenAPIClient, WardenAPIError
+from warden_platform.cli.ledger_theme import (
+    CLAY,
+    EMERALD_DARK,
+    INK_MUTED,
+    OCHRE_DARK,
+    format_advisory_source,
+    format_fix_checklist,
+    format_fix_progress,
+    format_job_stage,
+    format_review_status,
+    format_severity_compact,
+    format_stack_match,
+    format_threat_flags,
+    format_track_label,
+    format_triage_state,
+    format_triage_target,
+    ledger_panel,
+    ledger_table,
+    relative_time,
+    render_unified_diff,
+)
+
+app = typer.Typer(
+    name="warden",
+    help="Frenetic Warden Cloud CLI — EU-sovereign autonomous Git repository security.",
+    no_args_is_help=True,
+)
+repos_app = typer.Typer(help="Manage connected GitHub repositories.")
+advisories_app = typer.Typer(
+    help="Stream live global threat advisories (GHSA/Malware/OSV + CISA KEV) and check stack matches.",
+    invoke_without_command=True,
+)
+audits_app = typer.Typer(help="Inspect CVE and Day-1 Tier-1 proactive audit findings.")
+triage_app = typer.Typer(
+    help="Observe everything entering, running in, and decided by the triage pipeline.",
+    invoke_without_command=True,
+)
+fixes_app = typer.Typer(help="Review verified patches, diffs, and sandbox validation results.")
+policy_app = typer.Typer(help="Configure per-repository Auto-PR and sandbox test policies.")
+rollout_app = typer.Typer(help="Inspect Rollout Pull Requests and toggle workspace kill switch.")
+privacy_app = typer.Typer(help="Manage workspace privacy & Enterprise anonymized corpus opt-out.")
+auth_app = typer.Typer(help="Manage linked sign-in identities.")
+workspace_app = typer.Typer(help="List, switch, join, claim, or rename workspaces.")
+members_app = typer.Typer(help="Invite and manage members of the active workspace.")
+admin_app = typer.Typer(help="Platform administrator commands (invites, allowlist, kill switch).")
+admin_invite_app = typer.Typer(help="Create single-use private beta invite tokens.")
+admin_tenant_app = typer.Typer(help="Manage tenant status.")
+
+app.add_typer(auth_app, name="auth")
+app.add_typer(workspace_app, name="workspace")
+app.add_typer(members_app, name="members")
+app.add_typer(repos_app, name="repos")
+app.add_typer(advisories_app, name="advisories")
+app.add_typer(audits_app, name="audits")
+app.add_typer(triage_app, name="triage")
+app.add_typer(fixes_app, name="fixes")
+app.add_typer(policy_app, name="policy")
+app.add_typer(rollout_app, name="rollout")
+app.add_typer(privacy_app, name="privacy")
+app.add_typer(admin_app, name="admin")
+admin_app.add_typer(admin_invite_app, name="invite")
+admin_app.add_typer(admin_tenant_app, name="tenant")
+
+console = Console()
+
+# Hookable client factory for clean integration testing without globals leaking across tests
+_client_factory = None
+
+
+def set_client_factory(factory) -> None:
+    global _client_factory
+    _client_factory = factory
+
+
+def _get_client(api_url: str | None = None) -> WardenAPIClient:
+    if _client_factory is not None:
+        return _client_factory(api_url)
+    return WardenAPIClient(api_url=api_url, token_store=TokenStore())
+
+
+def _fail(exc: Exception) -> None:
+    console.print(f"[bold {CLAY}]Error:[/bold {CLAY}] {exc}")
+    raise typer.Exit(code=1) from exc
+
+
+# ----------------------------------------------------------------------
+# Auth & Connection Commands
+# ----------------------------------------------------------------------
+
+
+@app.command("login")
+def cmd_login(
+    provider: str = typer.Option("github", "--provider", help="Sign-in provider (default: github)."),
+    invite: str | None = typer.Option(None, "--invite", help="Platform or workspace invite code (inv_...)."),
+    workspace: str | None = typer.Option(
+        None,
+        "--workspace",
+        "-w",
+        help="Optional display name for your new workspace on first sign-in.",
+    ),
+    no_browser: bool = typer.Option(False, "--no-browser", help="Print login URL without opening a browser."),
+    poll_timeout: int = typer.Option(180, "--timeout", help="Seconds to wait for browser completion."),
+    api_url: str | None = typer.Option(None, "--api-url", help="Override Control Plane API URL."),
+) -> None:
+    """Sign in to Frenetic Warden Platform (stores a scoped session token in OS keyring)."""
+    client = _get_client(api_url)
+    start_body: dict[str, object] = {"provider": provider, "invite_code": invite}
+    if workspace is not None:
+        start_body["workspace_name"] = workspace
+    try:
+        started = client.request(
+            "POST",
+            "/v1/auth/device/start",
+            json_body=start_body,
+            require_auth=False,
+        )
+    except WardenAPIError as exc:
+        _fail(exc)
+
+    url = started["verification_url"]
+    user_code = started["user_code"]
+    device_code = started["device_code"]
+    interval = max(1, int(started.get("interval_seconds") or 2))
+
+    console.print(
+        ledger_panel(
+            f"Open: [bold {EMERALD_DARK}]{url}[/bold {EMERALD_DARK}]\n"
+            f"Code: [bold]{user_code}[/bold]\n"
+            f"Provider: {provider}",
+            title="Frenetic Warden Sign-In",
+            subtitle=provider,
+        )
+    )
+    if not no_browser:
+        webbrowser.open(url)
+
+    deadline = time.monotonic() + poll_timeout
+    while time.monotonic() < deadline:
+        try:
+            poll = client.request(
+                "POST",
+                "/v1/auth/device/poll",
+                json_body={"device_code": device_code},
+                require_auth=False,
+            )
+        except WardenAPIError as exc:
+            _fail(exc)
+
+        st = poll.get("status")
+        if st == "approved" and poll.get("api_token"):
+            backend = client.token_store.save_token(poll["api_token"], api_url=client.api_url)
+            console.print(
+                f"[bold {EMERALD_DARK}]● Signed in.[/bold {EMERALD_DARK}] Session token stored securely ({backend})."
+            )
+            return
+        if st == "denied":
+            _fail(RuntimeError(f"Access denied: {poll.get('error') or 'beta_access_required'}"))
+        if st in {"expired", "not_found"}:
+            _fail(RuntimeError("Login code expired. Run `warden login` again."))
+        time.sleep(interval)
+
+    _fail(RuntimeError("Timed out waiting for browser login."))
+
+
+@auth_app.command("link")
+def cmd_link_identity(
+    provider: str, api_url: str | None = typer.Option(None, "--api-url"),
+    no_browser: bool = typer.Option(False, "--no-browser"),
+) -> None:
+    """Link another sign-in method after proving control of it in your browser."""
+    client = _get_client(api_url)
+    try:
+        started = client.request("POST", "/v1/auth/link", json_body={"provider": provider})
+        url = started["authorization_url"]
+        console.print(f"Open {url}", markup=False)
+        if not no_browser:
+            webbrowser.open(url)
+        code = typer.prompt("Paste the one-time linking code from your browser", hide_input=True)
+        client.request("POST", "/v1/auth/link", json_body={
+            "provider": provider, "code": code, "state": started["state"],
+        })
+        console.print("Sign-in identity linked.")
+    except WardenAPIError as exc:
+        _fail(exc)
+
+
+@app.command("logout")
+def cmd_logout(
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Revoke the current CLI session token and remove it locally."""
+    client = _get_client(api_url)
+    try:
+        client.request("POST", "/v1/auth/logout")
+    except WardenAPIError:
+        pass
+    client.token_store.clear_token(api_url=client.api_url)
+    console.print(f"[{EMERALD_DARK}]Logged out and cleared local session token.[/{EMERALD_DARK}]")
+
+
+@app.command("whoami")
+def cmd_whoami(
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Show the authenticated user, linked sign-in providers, and active workspace."""
+    client = _get_client(api_url)
+    try:
+        data = client.request("GET", "/v1/auth/whoami")
+    except WardenAPIError as exc:
+        _fail(exc)
+
+    user = data["user"]
+    tenant = data["tenant"]
+    idents = ", ".join(
+        f"{i['provider']}:{i['provider_username'] or i['provider_subject']}"
+        for i in data.get("identities") or []
+    )
+    workspaces = data.get("workspaces") or []
+    ws_suffix = (
+        f" — {len(workspaces)} workspaces total (`warden workspace list`)"
+        if len(workspaces) > 1
+        else ""
+    )
+    repo_count = data.get("repo_count")
+    repo_line = (
+        f"{repo_count} / {tenant['max_repos']} repos"
+        if repo_count is not None
+        else f"max {tenant['max_repos']} repos"
+    )
+    claim_line = (
+        "\n[bold]Own Workspace:[/bold] eligible to claim (`warden workspace create \"<name>\"`)"
+        if data.get("can_claim_workspace")
+        else ""
+    )
+    if data["rollout_kill_switch_effective"]:
+        auto_pr_state = f"[{CLAY}]PAUSED (kill switch ON)[/{CLAY}]"
+    elif data.get("rollout_app_connected") is False:
+        auto_pr_state = (
+            f"[{OCHRE_DARK}]Not connected[/{OCHRE_DARK}] "
+            "(read-only; run `warden connect --app auto-pr` to enable PRs)"
+        )
+    elif data.get("rollout_app_connected") is True:
+        r_count = int(data.get("rollout_repos_count") or 0)
+        if r_count > 0:
+            auto_pr_state = f"[{EMERALD_DARK}]LIVE[/{EMERALD_DARK}] ({r_count} repo(s), kill switch OFF)"
+        else:
+            auto_pr_state = f"[{OCHRE_DARK}]Connected (0 repos enabled)[/{OCHRE_DARK}]"
+    else:
+        auto_pr_state = f"[{EMERALD_DARK}]Kill switch OFF[/{EMERALD_DARK}]"
+    console.print(
+        ledger_panel(
+            f"[bold]User:[/bold] {user['display_name']} ({user.get('primary_email') or 'no email'})\n"
+            f"[bold]Linked Sign-Ins:[/bold] {idents}\n"
+            f"[bold]Workspace:[/bold] {tenant['name']} (`{tenant['slug']}`, {data['role']}){ws_suffix}\n"
+            f"[bold]Repo Quota:[/bold] {repo_line}\n"
+            f"[bold]Auto-PR:[/bold] {auto_pr_state}\n"
+            f"[bold]Anonymized Corpus:[/bold] {'ON (default)' if tenant['contribute_anonymized_corpus'] else 'OPTED OUT (Enterprise)'}"
+            f"{claim_line}",
+            title="Frenetic Warden Session",
+            subtitle=tenant["slug"],
+        )
+    )
+
+
+# ----------------------------------------------------------------------
+# Workspaces & Multi-User Member Management
+# ----------------------------------------------------------------------
+
+
+@workspace_app.command("list")
+def cmd_workspace_list(api_url: str | None = typer.Option(None, "--api-url")) -> None:
+    """List workspaces you belong to and highlight the active workspace."""
+    client = _get_client(api_url)
+    try:
+        data = client.request("GET", "/v1/workspaces")
+    except WardenAPIError as exc:
+        _fail(exc)
+
+    table = ledger_table("Workspaces")
+    table.add_column("ACTIVE")
+    table.add_column("SLUG", style="bold")
+    table.add_column("NAME")
+    table.add_column("ROLE")
+    table.add_column("STATUS")
+    table.add_column("MAX REPOS", justify="right")
+    for item in data.get("workspaces") or []:
+        t = item["tenant"]
+        table.add_row(
+            f"[{EMERALD_DARK}]●[/{EMERALD_DARK}]" if item.get("is_active") else "",
+            t["slug"],
+            t["name"],
+            item["role"],
+            t["status"],
+            str(t["max_repos"]),
+        )
+    console.print(table)
+    if data.get("can_claim_workspace"):
+        console.print(
+            f"[{INK_MUTED}]You are eligible to claim your own workspace: `warden workspace create \"<name>\"`[/{INK_MUTED}]"
+        )
+
+
+@workspace_app.command("use")
+def cmd_workspace_use(
+    slug: str = typer.Argument(..., help="Target workspace slug."),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Switch your active CLI session to another workspace you belong to."""
+    client = _get_client(api_url)
+    try:
+        res = client.request("POST", f"/v1/workspaces/{slug}/use")
+    except WardenAPIError as exc:
+        _fail(exc)
+    ws = res["workspace"]
+    console.print(
+        f"[green]Switched active workspace to {ws['name']} (`{ws['slug']}`, {res['role']}).[/green]"
+    )
+
+
+@workspace_app.command("join")
+def cmd_workspace_join(
+    invite_code: str = typer.Argument(..., help="Workspace invite code (`inv_...`)."),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Join an existing workspace using a workspace invite code and switch to it."""
+    client = _get_client(api_url)
+    try:
+        res = client.request("POST", "/v1/workspaces/join", json_body={"invite_code": invite_code})
+    except WardenAPIError as exc:
+        _fail(exc)
+    ws = res["workspace"]
+    console.print(
+        f"[green]Joined workspace {ws['name']} (`{ws['slug']}`) as {res['role']}.[/green]"
+    )
+
+
+@workspace_app.command("create")
+def cmd_workspace_create(
+    name: str = typer.Argument(..., help="Display name for your workspace."),
+    invite: str | None = typer.Option(
+        None,
+        "--invite",
+        help="Optional platform invite code (`inv_...`) if not already allowlisted.",
+    ),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Claim your single owned workspace (available to allowlisted users or platform invite holders)."""
+    client = _get_client(api_url)
+    body: dict[str, object] = {"name": name}
+    if invite is not None:
+        body["invite_code"] = invite
+    try:
+        res = client.request("POST", "/v1/workspaces", json_body=body)
+    except WardenAPIError as exc:
+        _fail(exc)
+    ws = res["workspace"]
+    console.print(
+        f"[green]Created and activated workspace {ws['name']} (`{ws['slug']}`, max {ws['max_repos']} repos).[/green]"
+    )
+
+
+@workspace_app.command("rename")
+def cmd_workspace_rename(
+    name: str | None = typer.Argument(None, help="New workspace display name."),
+    slug: str | None = typer.Option(None, "--slug", help="Optional new workspace slug."),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Rename the active workspace (owner or admin only)."""
+    if name is None and slug is None:
+        _fail(ValueError("Provide a new workspace name and/or `--slug`."))
+    client = _get_client(api_url)
+    body = {k: v for k, v in {"name": name, "slug": slug}.items() if v is not None}
+    try:
+        res = client.request("PATCH", "/v1/workspace", json_body=body)
+    except WardenAPIError as exc:
+        _fail(exc)
+    ws = res["workspace"]
+    console.print(f"[green]Updated workspace:[/green] {ws['name']} (`{ws['slug']}`)")
+
+
+@members_app.command("list")
+def cmd_members_list(api_url: str | None = typer.Option(None, "--api-url")) -> None:
+    """List members of the active workspace."""
+    client = _get_client(api_url)
+    try:
+        data = client.request("GET", "/v1/workspace/members")
+    except WardenAPIError as exc:
+        _fail(exc)
+    table = ledger_table(f"Workspace Members ({data['workspace']})")
+    table.add_column("USER ID")
+    table.add_column("NAME", style="bold")
+    table.add_column("ROLE")
+    table.add_column("IDENTITIES")
+    table.add_column("EMAIL")
+    for m in data.get("members") or []:
+        table.add_row(
+            m["user_id"],
+            m["display_name"] or "-",
+            m["role"],
+            ", ".join(m.get("identities") or []) or "-",
+            m.get("primary_email") or "-",
+        )
+    console.print(table)
+
+
+@members_app.command("invite")
+def cmd_members_invite(
+    role: str = typer.Option("member", "--role", help="Role for invited user: admin | member | viewer"),
+    note: str = typer.Option("", "--note"),
+    max_uses: int = typer.Option(1, "--max-uses"),
+    expires_days: int = typer.Option(7, "--expires-days"),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Create a workspace-scoped invite code (`inv_...`) for teammates."""
+    client = _get_client(api_url)
+    try:
+        res = client.request(
+            "POST",
+            "/v1/workspace/invites",
+            json_body={
+                "role": role.strip().lower(),
+                "note": note,
+                "max_uses": max_uses,
+                "expires_days": expires_days,
+            },
+        )
+    except WardenAPIError as exc:
+        _fail(exc)
+    console.print(
+        ledger_panel(
+            f"Workspace: [bold]{res['workspace']}[/bold] (role: {res['role']})\n"
+            f"Invite Code: [bold {EMERALD_DARK}]{res['invite_code']}[/bold {EMERALD_DARK}]\n"
+            f"New user: `warden login --invite {res['invite_code']}`\n"
+            f"Existing user: `warden workspace join {res['invite_code']}`\n"
+            f"Max Uses: {res['max_uses']} | Expires: {res['expires_at']}",
+            title="Workspace Invite Created",
+            subtitle=res["workspace"],
+        )
+    )
+
+
+@members_app.command("invites")
+def cmd_members_invites(api_url: str | None = typer.Option(None, "--api-url")) -> None:
+    """List invite codes created for the active workspace."""
+    client = _get_client(api_url)
+    try:
+        data = client.request("GET", "/v1/workspace/invites")
+    except WardenAPIError as exc:
+        _fail(exc)
+    table = ledger_table(f"Workspace Invites ({data['workspace']})")
+    table.add_column("INVITE ID")
+    table.add_column("PREFIX")
+    table.add_column("ROLE")
+    table.add_column("USES")
+    table.add_column("STATUS")
+    table.add_column("EXPIRES")
+    table.add_column("NOTE")
+    for inv in data.get("invites") or []:
+        if inv.get("revoked_at"):
+            st = "revoked"
+        elif inv["uses_count"] >= inv["max_uses"]:
+            st = "used"
+        else:
+            st = "active"
+        table.add_row(
+            inv["id"],
+            inv["code_prefix"],
+            inv.get("role") or "-",
+            f"{inv['uses_count']}/{inv['max_uses']}",
+            st,
+            inv["expires_at"],
+            inv.get("note") or "-",
+        )
+    console.print(table)
+
+
+@members_app.command("revoke-invite")
+def cmd_members_revoke_invite(
+    invite_id: str = typer.Argument(..., help="Workspace invite UUID."),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Revoke an active workspace invite code."""
+    client = _get_client(api_url)
+    try:
+        res = client.request("DELETE", f"/v1/workspace/invites/{invite_id}")
+    except WardenAPIError as exc:
+        _fail(exc)
+    console.print(f"[yellow]Revoked invite {res['invite_id']}.[/yellow]")
+
+
+@members_app.command("role")
+def cmd_members_role(
+    user_id: str = typer.Argument(..., help="Member user UUID."),
+    role: str = typer.Option(..., "--role", help="owner | admin | member | viewer"),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Update a member's role in the active workspace."""
+    client = _get_client(api_url)
+    try:
+        res = client.request(
+            "PATCH",
+            f"/v1/workspace/members/{user_id}",
+            json_body={"role": role.strip().lower()},
+        )
+    except WardenAPIError as exc:
+        _fail(exc)
+    m = res["member"]
+    console.print(f"[green]Updated {m['display_name']} ({m['user_id']}) -> {m['role']}[/green]")
+
+
+@members_app.command("remove")
+def cmd_members_remove(
+    user_id: str = typer.Argument(..., help="Member user UUID to remove."),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Remove a member from the active workspace and revoke their workspace sessions."""
+    client = _get_client(api_url)
+    try:
+        res = client.request("DELETE", f"/v1/workspace/members/{user_id}")
+    except WardenAPIError as exc:
+        _fail(exc)
+    console.print(f"[yellow]Removed {res['user_id']} from workspace `{res['workspace']}`.[/yellow]")
+
+
+@app.command("connect")
+def cmd_connect(
+    app_kind: str = typer.Option(
+        "core",
+        "--app",
+        help="GitHub App to install: `core` (read-only + Checks/SARIF) or `auto-pr` (opt-in PR writes).",
+    ),
+    installation_id: int | None = typer.Option(None, "--installation-id", min=1, help="Verify an existing installation directly."),
+    no_browser: bool = typer.Option(False, "--no-browser"),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Connect GitHub organizations/repositories via signed Two-App installation handshake."""
+    kind_map = {
+        "core": "core_readonly",
+        "auto-pr": "rollout_write",
+        "autopr": "rollout_write",
+        "rollout": "rollout_write",
+    }
+    if app_kind not in kind_map:
+        _fail(ValueError("`--app` must be `core` (read-only) or `auto-pr` (opt-in PR writes)."))
+    client = _get_client(api_url)
+    try:
+        res = client.request(
+            "POST",
+            "/v1/github/connect",
+            json_body={"app_kind": kind_map[app_kind], **({"installation_id": installation_id} if installation_id else {})},
+        )
+    except WardenAPIError as exc:
+        _fail(exc)
+
+    url = res["install_url"]
+    console.print(
+        ledger_panel(
+            f"App: [bold]{res['app_slug']}[/bold] ({res['app_kind']})\n"
+            f"Install URL: [bold {EMERALD_DARK}]{url}[/bold {EMERALD_DARK}]\n"
+            f"Expires: {res['expires_at']}",
+            title="Connect GitHub App",
+            subtitle="Two-App Handshake",
+        )
+    )
+    if not no_browser:
+        webbrowser.open(url)
+
+
+# ----------------------------------------------------------------------
+# Repos, Scans & Baselines
+# ----------------------------------------------------------------------
+
+
+@repos_app.command("list")
+def cmd_repos_list(api_url: str | None = typer.Option(None, "--api-url")) -> None:
+    """List connected repositories, Auto-PR policy, and offline sandbox baseline status."""
+    client = _get_client(api_url)
+    try:
+        data = client.request("GET", "/v1/repos")
+    except WardenAPIError as exc:
+        _fail(exc)
+
+    repos = data.get("repos") or []
+    repo_count = data.get("repo_count", len(repos))
+    max_repos = data.get("max_repos")
+    caption = f"{repo_count} / {max_repos} repositories" if max_repos is not None else None
+    table = ledger_table("Repositories", caption=caption)
+    table.add_column("REPOSITORY", style="bold")
+    table.add_column("BRANCH")
+    table.add_column("AUTO-PR")
+    table.add_column("GITHUB PR ACCESS")
+    table.add_column("SANDBOX BASELINE")
+    for r in repos:
+        bl = r.get("latest_baseline")
+        bl_str = f"{bl['status']} ({bl['duration_ms']}ms)" if bl else "not checked"
+        auto_pr_access = (
+            f"[{EMERALD_DARK}]● connected[/{EMERALD_DARK}]"
+            if r.get("rollout_installation_id")
+            else f"[{INK_MUTED}]○ read-only[/{INK_MUTED}]"
+        )
+        table.add_row(r["github_slug"], r["default_branch"], r["auto_pr_mode"], auto_pr_access, bl_str)
+    console.print(table)
+
+
+@repos_app.command("remove")
+def cmd_repos_remove(
+    repo: str = typer.Argument(..., help="Repository `owner/name` slug or UUID to remove."),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Remove a repository from the active workspace and opt it out of future Connect syncs."""
+    client = _get_client(api_url)
+    try:
+        repo_id = client.resolve_repo_id(repo)
+        res = client.request("DELETE", f"/v1/repos/{repo_id}")
+    except WardenAPIError as exc:
+        _fail(exc)
+    slug = res.get("github_slug") or repo
+    console.print(
+        f"[yellow]Removed repository {slug} ({res['repo_id']}) and opted it out of auto-sync.[/yellow]"
+    )
+    console.print(
+        f"[{INK_MUTED}]Use `warden repos restore {slug}` to re-add it later, or deselect it in "
+        f"GitHub App settings to also revoke GitHub-side access.[/{INK_MUTED}]"
+    )
+
+
+@repos_app.command("ignored")
+def cmd_repos_ignored(api_url: str | None = typer.Option(None, "--api-url")) -> None:
+    """List repositories opted out of automatic GitHub installation sync."""
+    client = _get_client(api_url)
+    try:
+        data = client.request("GET", "/v1/repos/ignored")
+    except WardenAPIError as exc:
+        _fail(exc)
+
+    ignored = data.get("ignored_repos") or []
+    if not ignored:
+        console.print(f"[{INK_MUTED}]No opted-out repositories in this workspace.[/{INK_MUTED}]")
+        return
+    table = ledger_table("Opted-out Repositories", caption=f"{len(ignored)} opted out")
+    table.add_column("REPOSITORY", style="bold")
+    table.add_column("REMOVED AT")
+    for item in ignored:
+        slug = str(item.get("display_slug") or item.get("github_slug") or "-")
+        ignored_at = str(item.get("ignored_at") or "-")
+        table.add_row(slug, ignored_at)
+    console.print(table)
+
+
+@repos_app.command("restore")
+def cmd_repos_restore(
+    repo: str = typer.Argument(..., help="Repository `owner/name` slug to restore from opt-out."),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Clear a repository's opt-out and reconnect it from your active GitHub installation."""
+    client = _get_client(api_url)
+    try:
+        res = client.request("POST", "/v1/repos/restore", json_body={"github_slug": repo.strip()})
+    except WardenAPIError as exc:
+        _fail(exc)
+    slug = res.get("github_slug") or repo
+    if res.get("reconnected"):
+        jobs = int(res.get("jobs_enqueued") or 0)
+        suffix = f" (queued {jobs} scan job(s))" if jobs else ""
+        console.print(f"[{EMERALD_DARK}]✓ Restored and reconnected {slug}{suffix}.[/{EMERALD_DARK}]")
+    else:
+        console.print(
+            f"[{EMERALD_DARK}]✓ Cleared opt-out for {slug}.[/{EMERALD_DARK}] "
+            f"[{INK_MUTED}]Run `warden connect` if it is not currently selected in GitHub.[/{INK_MUTED}]"
+        )
+
+
+@app.command("scan")
+def cmd_scan(
+    repo: str = typer.Argument(..., help="Repository `owner/name` slug or UUID."),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Trigger an immediate snapshot + OSV CVE match + Tier-1 SAST/hygiene + first-party code audit."""
+    client = _get_client(api_url)
+    try:
+        repo_id = client.resolve_repo_id(repo)
+        res = client.request("POST", f"/v1/repos/{repo_id}/scan")
+    except WardenAPIError as exc:
+        _fail(exc)
+    console.print(f"[green]Queued snapshot, Tier-1 SAST/hygiene & code audit for {res['repo']}:[/green] {res['queued_job_ids']}")
+
+
+@app.command("audit")
+def cmd_audit(
+    repo: str = typer.Argument(..., help="Repository `owner/name` slug or UUID."),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Trigger an on-demand agentic first-party source-code security audit."""
+    client = _get_client(api_url)
+    try:
+        repo_id = client.resolve_repo_id(repo)
+        res = client.request("POST", f"/v1/repos/{repo_id}/audit")
+    except WardenAPIError as exc:
+        _fail(exc)
+    console.print(f"[green]Queued first-party code audit for {res['repo']}:[/green] job {res['job_id']}")
+
+
+@app.command("baseline")
+def cmd_baseline(
+    repo: str = typer.Argument(..., help="Repository `owner/name` slug or UUID."),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Run an offline gVisor sandbox `install + build + test` baseline check for a repository."""
+    client = _get_client(api_url)
+    try:
+        repo_id = client.resolve_repo_id(repo)
+        res = client.request("POST", f"/v1/repos/{repo_id}/baseline")
+    except WardenAPIError as exc:
+        _fail(exc)
+    console.print(f"[green]Queued offline baseline check for {res['repo']}:[/green] job {res['job_id']}")
+
+
+# ----------------------------------------------------------------------
+# Audits & SARIF
+# ----------------------------------------------------------------------
+
+
+@audits_app.command("list")
+def cmd_audits_list(
+    repo: str | None = typer.Option(None, "--repo"),
+    status_filter: str | None = typer.Option("OPEN", "--status"),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """List CVE and Day-1 Tier-1 proactive audit findings (secrets, Actions, IaC)."""
+    client = _get_client(api_url)
+    try:
+        params: dict[str, str] = {}
+        if repo:
+            params["repo_id"] = client.resolve_repo_id(repo)
+        if status_filter:
+            params["status"] = status_filter
+        data = client.request("GET", "/v1/audits", params=params)
+    except WardenAPIError as exc:
+        _fail(exc)
+
+    table = ledger_table("Findings", caption=data.get("advisory_feed"))
+    table.add_column("SEV", no_wrap=True)
+    table.add_column("TRACK")
+    table.add_column("RULE / ADVISORY")
+    table.add_column("LOCATION")
+    table.add_column("TITLE")
+    for f in data.get("findings") or []:
+        loc = f"{f['file_path']}:{f['line_number']}" if f.get("file_path") else "-"
+        table.add_row(
+            format_severity_compact(f["severity"]),
+            format_track_label(f["source_track"]),
+            f["rule_id"] or f["advisory_id"],
+            loc,
+            f["title"][:60],
+        )
+    console.print(table)
+
+
+# ----------------------------------------------------------------------
+# Global Threat Advisories Feed
+# ----------------------------------------------------------------------
+
+
+def _render_advisories(
+    *,
+    matched_only: bool,
+    kev_only: bool,
+    malware_only: bool,
+    ecosystem: str | None,
+    severity: str | None,
+    source: str | None,
+    limit: int,
+    api_url: str | None,
+) -> None:
+    client = _get_client(api_url)
+    try:
+        params: dict[str, str] = {"limit": str(limit)}
+        if matched_only:
+            params["matched_only"] = "true"
+        if kev_only:
+            params["kev_only"] = "true"
+        if malware_only:
+            params["malware_only"] = "true"
+        if ecosystem:
+            params["ecosystem"] = ecosystem
+        if severity:
+            params["severity"] = severity
+        if source:
+            params["source"] = source
+        data = client.request("GET", "/v1/advisories", params=params)
+    except WardenAPIError as exc:
+        _fail(exc)
+
+    counts = data.get("counts") or {}
+    summary_parts = [
+        f"[bold]{counts.get('total', 0)} advisories[/bold]",
+        f"[{CLAY}]■ {counts.get('matched', 0)} matching your repos[/{CLAY}]",
+        f"[{CLAY}]■ {counts.get('critical', 0)} critical[/{CLAY}]",
+        f"[{OCHRE_DARK}]■ {counts.get('high', 0)} high[/{OCHRE_DARK}]",
+    ]
+    if counts.get("kev"):
+        summary_parts.append(f"[bold {CLAY}]■ {counts['kev']} CISA KEV[/bold {CLAY}]")
+    if counts.get("malware"):
+        summary_parts.append(f"[bold {CLAY}]■ {counts['malware']} malware[/bold {CLAY}]")
+    console.print("  ".join(summary_parts))
+    table = ledger_table("Global Advisories", caption=data.get("advisory_feed"))
+    table.add_column("SEV")
+    table.add_column("STACK")
+    table.add_column("SRC")
+    table.add_column("ADVISORY", min_width=15, ratio=3, overflow="fold")
+    table.add_column("PACKAGE", ratio=3, overflow="fold")
+    table.add_column("FIXED / AGE", ratio=2)
+    for adv in data.get("advisories") or []:
+        pkg = f"{adv.get('ecosystem')}:{adv.get('package_name')}" if adv.get("ecosystem") else str(adv.get("package_name") or "-")
+        fix_part = f"fix {adv['fixed_version']}" if adv.get("fixed_version") else (adv.get("affected_range") or "-")
+        table.add_row(
+            format_severity_compact(adv.get("severity")),
+            format_stack_match(int(adv.get("matched_count") or 0), on_dark=True),
+            format_advisory_source(
+                adv.get("source"),
+                kev_listed=bool(adv.get("kev_listed")),
+                is_malware=bool(adv.get("is_malware")),
+                on_dark=True,
+            ),
+            str(adv.get("advisory_ref") or adv.get("external_id") or "-"),
+            pkg,
+            f"{fix_part} · {relative_time(adv.get('updated_at'))}",
+        )
+    console.print(table)
+
+
+@advisories_app.callback()
+def cmd_advisories_default(
+    ctx: typer.Context,
+    matched_only: bool = typer.Option(False, "--matched", help="Show only advisories matching your connected repos."),
+    kev_only: bool = typer.Option(False, "--kev", help="Show only CISA KEV actively exploited advisories."),
+    malware_only: bool = typer.Option(False, "--malware", help="Show only confirmed supply-chain malware advisories."),
+    ecosystem: str | None = typer.Option(None, "--ecosystem", help="npm | pypi | cargo | go | maven | rubygems | composer"),
+    severity: str | None = typer.Option(None, "--severity", help="CRITICAL | HIGH | MEDIUM | LOW"),
+    source: str | None = typer.Option(None, "--source", help="ghsa | ghsa_malware | osv"),
+    limit: int = typer.Option(50, "--limit", min=1, max=250),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Stream recent global threat advisories (GHSA/Malware/OSV + CISA KEV) annotated with matches in your workspace."""
+    if ctx.invoked_subcommand is None:
+        _render_advisories(
+            matched_only=matched_only,
+            kev_only=kev_only,
+            malware_only=malware_only,
+            ecosystem=ecosystem,
+            severity=severity,
+            source=source,
+            limit=limit,
+            api_url=api_url,
+        )
+
+
+@advisories_app.command("list")
+def cmd_advisories_list(
+    matched_only: bool = typer.Option(False, "--matched", help="Show only advisories matching your connected repos."),
+    kev_only: bool = typer.Option(False, "--kev", help="Show only CISA KEV actively exploited advisories."),
+    malware_only: bool = typer.Option(False, "--malware", help="Show only confirmed supply-chain malware advisories."),
+    ecosystem: str | None = typer.Option(None, "--ecosystem", help="npm | pypi | cargo | go | maven | rubygems | composer"),
+    severity: str | None = typer.Option(None, "--severity", help="CRITICAL | HIGH | MEDIUM | LOW"),
+    source: str | None = typer.Option(None, "--source", help="ghsa | ghsa_malware | osv"),
+    limit: int = typer.Option(50, "--limit", min=1, max=250),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """List recent global threat advisories (GHSA/Malware/OSV + CISA KEV) annotated with matches in your workspace."""
+    _render_advisories(
+        matched_only=matched_only,
+        kev_only=kev_only,
+        malware_only=malware_only,
+        ecosystem=ecosystem,
+        severity=severity,
+        source=source,
+        limit=limit,
+        api_url=api_url,
+    )
+
+
+# ----------------------------------------------------------------------
+# Triage Pipeline Observability
+# ----------------------------------------------------------------------
+
+
+def _render_triage(
+    *,
+    repo: str | None,
+    status_filter: str | None,
+    job_type: str | None,
+    include_all: bool,
+    limit: int,
+    api_url: str | None,
+) -> None:
+    client = _get_client(api_url)
+    try:
+        params: dict[str, str] = {"limit": str(limit)}
+        if repo:
+            params["repo_id"] = client.resolve_repo_id(repo)
+        if status_filter:
+            params["status"] = status_filter
+        if job_type:
+            params["job_type"] = job_type
+        if include_all:
+            params["include_all"] = "true"
+        data = client.request("GET", "/v1/triage", params=params)
+    except WardenAPIError as exc:
+        _fail(exc)
+
+    counts = data.get("counts") or {}
+    summary_parts = [
+        f"[bold]{counts.get('total', 0)} items[/bold]",
+        f"[{OCHRE_DARK}]● {counts.get('running', 0)} running[/{OCHRE_DARK}]",
+        f"[{INK_MUTED}]○ {counts.get('queued', 0)} queued[/{INK_MUTED}]",
+        f"[{CLAY}]■ {counts.get('affected', 0)} affected[/{CLAY}]",
+        f"[{EMERALD_DARK}]✓ {counts.get('not_affected', 0)} not affected[/{EMERALD_DARK}]",
+    ]
+    failed_total = int(counts.get("failed", 0)) + int(counts.get("dead_letter", 0))
+    if failed_total:
+        summary_parts.append(f"[{CLAY}]✗ {failed_total} failed[/{CLAY}]")
+    if counts.get("kev"):
+        summary_parts.append(f"[bold {CLAY}]■ {counts['kev']} KEV[/bold {CLAY}]")
+    if counts.get("malware"):
+        summary_parts.append(f"[bold {CLAY}]■ {counts['malware']} malware[/bold {CLAY}]")
+    console.print("  ".join(summary_parts))
+
+    table = ledger_table("Triage Pipeline", caption=data.get("advisory_feed"))
+    table.add_column("STATE")
+    table.add_column("STAGE")
+    table.add_column("SEV")
+    table.add_column("REPOSITORY", ratio=2, overflow="fold")
+    table.add_column("TARGET / ADVISORY", min_width=15, ratio=4, overflow="fold")
+    table.add_column("DETAIL", ratio=3)
+
+    for item in data.get("items") or []:
+        detail = (
+            item.get("last_error")
+            or item.get("triage_reasoning")
+            or item.get("summary")
+            or ""
+        )
+        if not detail and isinstance(item.get("outcome"), dict):
+            oc = item["outcome"]
+            if oc.get("fix_id"):
+                detail = f"fix {str(oc['fix_id'])[:12]} ({oc.get('validation_status') or 'created'})"
+            elif oc.get("advisory_matches") is not None:
+                detail = f"{oc.get('dependencies_indexed', 0)} deps · {oc.get('advisory_matches', 0)} matches"
+            elif oc.get("tier1_findings") is not None:
+                detail = f"{oc.get('tier1_findings', 0)} tier-1 findings"
+            elif oc.get("status"):
+                detail = str(oc["status"])
+        age = relative_time(item.get("updated_at"))
+        attempts = int(item.get("attempts") or 0)
+        max_attempts = int(item.get("max_attempts") or 3)
+        meta_prefix = f"{age} (try {attempts}/{max_attempts})" if attempts > 1 else age
+        detail_str = f"{meta_prefix} · {str(detail).replace(chr(10), ' ')[:64]}" if detail else meta_prefix
+        from rich.text import Text
+
+        target_txt = Text()
+        flags = format_threat_flags(
+            kev_listed=bool(item.get("kev_listed")),
+            is_malware=bool(item.get("is_malware")),
+        )
+        if len(flags) > 0:
+            target_txt.append_text(flags)
+            target_txt.append(" ")
+        target_txt.append(format_triage_target(item)[:56])
+        table.add_row(
+            format_triage_state(item.get("status"), item.get("triage_verdict"), on_dark=True),
+            format_job_stage(item.get("job_type") or ""),
+            format_severity_compact(item.get("severity")),
+            item.get("repo_slug") or "-",
+            target_txt,
+            detail_str,
+        )
+    console.print(table)
+
+
+@triage_app.callback()
+def cmd_triage_default(
+    ctx: typer.Context,
+    repo: str | None = typer.Option(None, "--repo", help="Filter by repository `owner/name` slug or UUID."),
+    status_filter: str | None = typer.Option(
+        None, "--status", help="QUEUED | RUNNING | COMPLETED | FAILED | DEAD_LETTER"
+    ),
+    job_type: str | None = typer.Option(
+        None,
+        "--type",
+        help="CVE_TRIAGE | REMEDIATION | REPO_SNAPSHOT | TIER1_AUDIT | CODE_AUDIT | BASELINE_CHECK | ROLLOUT_PR",
+    ),
+    include_all: bool = typer.Option(False, "--all", help="Include internal corpus jobs."),
+    limit: int = typer.Option(50, "--limit", min=1, max=200),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Observe everything entering, running in, and decided by the triage pipeline."""
+    if ctx.invoked_subcommand is None:
+        _render_triage(
+            repo=repo,
+            status_filter=status_filter,
+            job_type=job_type,
+            include_all=include_all,
+            limit=limit,
+            api_url=api_url,
+        )
+
+
+@triage_app.command("list")
+def cmd_triage_list(
+    repo: str | None = typer.Option(None, "--repo", help="Filter by repository `owner/name` slug or UUID."),
+    status_filter: str | None = typer.Option(
+        None, "--status", help="QUEUED | RUNNING | COMPLETED | FAILED | DEAD_LETTER"
+    ),
+    job_type: str | None = typer.Option(
+        None,
+        "--type",
+        help="CVE_TRIAGE | REMEDIATION | REPO_SNAPSHOT | TIER1_AUDIT | CODE_AUDIT | BASELINE_CHECK | ROLLOUT_PR",
+    ),
+    include_all: bool = typer.Option(False, "--all", help="Include internal corpus jobs."),
+    limit: int = typer.Option(50, "--limit", min=1, max=200),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """List queued, running, and decided triage & pipeline jobs."""
+    _render_triage(
+        repo=repo,
+        status_filter=status_filter,
+        job_type=job_type,
+        include_all=include_all,
+        limit=limit,
+        api_url=api_url,
+    )
+
+
+@audits_app.command("sarif")
+def cmd_audits_sarif(
+    repo: str = typer.Argument(..., help="Repository `owner/name` slug or UUID."),
+    output: Path | None = typer.Option(None, "--output", "-o", help="Write SARIF 2.1.0 JSON to file."),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Export open findings for a repository as SARIF 2.1.0 JSON."""
+    client = _get_client(api_url)
+    try:
+        repo_id = client.resolve_repo_id(repo)
+        sarif = client.request("GET", f"/v1/repos/{repo_id}/sarif")
+    except WardenAPIError as exc:
+        _fail(exc)
+    rendered = json.dumps(sarif, indent=2)
+    if output:
+        output.write_text(rendered, encoding="utf-8")
+        console.print(f"[green]Wrote SARIF 2.1.0 report to {output}[/green]")
+    else:
+        console.print(rendered)
+
+
+# ----------------------------------------------------------------------
+# Fixes & Review
+# ----------------------------------------------------------------------
+
+
+@fixes_app.command("list")
+def cmd_fixes_list(
+    repo: str | None = typer.Option(None, "--repo"),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """List verified security fixes and their sandbox validation & review states."""
+    client = _get_client(api_url)
+    try:
+        params = {"repo_id": client.resolve_repo_id(repo)} if repo else None
+        data = client.request("GET", "/v1/fixes", params=params)
+    except WardenAPIError as exc:
+        _fail(exc)
+
+    table = ledger_table("Verified Fixes")
+    table.add_column("FIX ID", no_wrap=True)
+    table.add_column("SEV", no_wrap=True)
+    table.add_column("VERIFICATION", no_wrap=True)
+    table.add_column("REVIEW", no_wrap=True)
+    table.add_column("RESOLUTION")
+    table.add_column("TITLE")
+    for fx in data.get("fixes") or []:
+        table.add_row(
+            fx["id"][:12],
+            format_severity_compact(fx["severity"]),
+            format_fix_progress(fx["validation_status"], on_dark=True),
+            format_review_status(fx["review_status"], on_dark=True),
+            fx["resolution_status"],
+            fx["title"][:55],
+        )
+    console.print(table)
+
+
+@fixes_app.command("show")
+def cmd_fixes_show(
+    fix_id: str = typer.Argument(..., help="Fix UUID."),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Display full patch diff and sandbox verification status."""
+    client = _get_client(api_url)
+    try:
+        data = client.request("GET", f"/v1/fixes/{fix_id}")
+    except WardenAPIError as exc:
+        _fail(exc)
+    fx = data["fix"]
+    checks_line = format_fix_checklist(fx["validation_status"]).plain
+    console.print(
+        ledger_panel(
+            f"[bold]{fx['title']}[/bold]\n"
+            f"Severity: {fx['severity']} | Validation: {fx['validation_status']} | Review: {fx['review_status']}\n"
+            f"Checks: {checks_line}\n\n"
+            f"{fx.get('summary') or ''}",
+            title=f"Verified Fix {fx['id'][:12]}",
+            subtitle=fx["id"],
+        )
+    )
+    if fx.get("diff_text"):
+        console.print(
+            ledger_panel(
+                render_unified_diff(fx["diff_text"], max_lines=None, light_surface=False),
+                title="Patch Diff",
+                subtitle=f"{len(fx['diff_text'].splitlines())} lines",
+            )
+        )
+
+
+@fixes_app.command("review")
+def cmd_fixes_review(
+    fix_id: str = typer.Argument(...),
+    status_val: str = typer.Option(..., "--status", help="APPROVED | NEEDS_CHANGES | REJECTED | FALSE_POSITIVE"),
+    notes: str = typer.Option("", "--notes"),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Record a human review verdict on a proposed fix."""
+    client = _get_client(api_url)
+    try:
+        res = client.request(
+            "POST",
+            f"/v1/fixes/{fix_id}/review",
+            json_body={"review_status": status_val.upper(), "notes": notes},
+        )
+    except WardenAPIError as exc:
+        _fail(exc)
+    console.print(f"[green]Updated fix {res['fix']['id']} -> {res['fix']['review_status']}[/green]")
+
+
+@fixes_app.command("open-pr")
+def cmd_fixes_open_pr(
+    fix_id: str = typer.Argument(...),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview rollout PR without pushing."),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Open a verified Pull Request via the companion `Frenetic Warden Rollout` GitHub App."""
+    client = _get_client(api_url)
+    try:
+        res = client.request("POST", f"/v1/fixes/{fix_id}/open-pr", json_body={"dry_run": dry_run})
+    except WardenAPIError as exc:
+        _fail(exc)
+    console.print_json(json.dumps(res["result"]))
+
+
+# ----------------------------------------------------------------------
+# Policy, Rollout & Privacy
+# ----------------------------------------------------------------------
+
+
+@policy_app.command("set")
+def cmd_policy_set(
+    repo: str = typer.Argument(..., help="Repository `owner/name` slug or UUID."),
+    mode: str | None = typer.Option(None, "--mode", help="observe | safe_deps | full"),
+    draft: bool | None = typer.Option(None, "--draft/--ready"),
+    fork_owner: str | None = typer.Option(None, "--fork-owner"),
+    install_cmd: str | None = typer.Option(None, "--install-cmd"),
+    build_cmd: str | None = typer.Option(None, "--build-cmd"),
+    test_cmd: str | None = typer.Option(None, "--test-cmd"),
+    enabled: bool | None = typer.Option(None, "--enable/--disable"),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Update repository Auto-PR policy and custom sandbox install/build/test commands."""
+    client = _get_client(api_url)
+    body = {
+        k: v
+        for k, v in {
+            "enabled": enabled,
+            "auto_pr_mode": mode,
+            "auto_pr_draft": draft,
+            "auto_pr_fork_owner": fork_owner,
+            "custom_install_cmd": install_cmd,
+            "custom_build_cmd": build_cmd,
+            "custom_test_cmd": test_cmd,
+        }.items()
+        if v is not None
+    }
+    try:
+        repo_id = client.resolve_repo_id(repo)
+        res = client.request("PATCH", f"/v1/repos/{repo_id}/policy", json_body=body)
+    except WardenAPIError as exc:
+        _fail(exc)
+    r = res["repo"]
+    console.print(
+        f"[green]Updated {r['github_slug']}:[/green] mode={r['auto_pr_mode']} draft={r['auto_pr_draft']} enabled={r['enabled']}"
+    )
+
+
+@rollout_app.command("prs")
+def cmd_rollout_prs(api_url: str | None = typer.Option(None, "--api-url")) -> None:
+    """List Rollout Pull Requests opened by Frenetic Warden Rollout."""
+    client = _get_client(api_url)
+    try:
+        data = client.request("GET", "/v1/rollout/prs")
+    except WardenAPIError as exc:
+        _fail(exc)
+    table = ledger_table("Pull Requests")
+    table.add_column("PR #", justify="right")
+    table.add_column("BRANCH")
+    table.add_column("STATUS")
+    table.add_column("URL")
+    for p in data.get("pull_requests") or []:
+        table.add_row(str(p["pr_number"]), p["branch_name"], p["status"], p["pr_url"])
+    console.print(table)
+
+
+@rollout_app.command("kill-switch")
+def cmd_rollout_kill_switch(
+    state: str = typer.Argument(..., help="on | off"),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Instantly halt or resume all Rollout PR writes for this workspace."""
+    val = state.strip().lower()
+    if val not in {"on", "off"}:
+        _fail(ValueError("State must be `on` or `off`."))
+    client = _get_client(api_url)
+    try:
+        res = client.request("POST", "/v1/rollout/kill-switch", json_body={"enabled": val == "on"})
+    except WardenAPIError as exc:
+        _fail(exc)
+    console.print(f"[bold]Workspace rollout kill switch:[/bold] {'ON' if res['rollout_kill_switch'] else 'OFF'}")
+
+
+@privacy_app.command("corpus")
+def cmd_privacy_corpus(
+    state: str = typer.Argument(..., help="on | off (Enterprise opt-out)"),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Toggle contribution of AST-anonymized vulnerability/fix samples (Enterprise opt-out)."""
+    val = state.strip().lower()
+    if val not in {"on", "off"}:
+        _fail(ValueError("State must be `on` or `off`."))
+    client = _get_client(api_url)
+    try:
+        res = client.request(
+            "PATCH", "/v1/tenant/privacy", json_body={"contribute_anonymized_corpus": val == "on"}
+        )
+    except WardenAPIError as exc:
+        _fail(exc)
+    console.print(
+        f"[bold]Anonymized training corpus contribution:[/bold] "
+        f"{'ON' if res['contribute_anonymized_corpus'] else 'OFF (Enterprise Opt-Out)'}"
+    )
+
+
+# ----------------------------------------------------------------------
+# Platform Admin Commands (Private Beta Gating)
+# ----------------------------------------------------------------------
+
+
+@admin_invite_app.command("create")
+def cmd_admin_invite_create(
+    note: str = typer.Option("", "--note"),
+    max_uses: int = typer.Option(1, "--max-uses"),
+    expires_days: int = typer.Option(7, "--expires-days"),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Generate a single-use private beta invite code (`inv_...`)."""
+    client = _get_client(api_url)
+    try:
+        res = client.request(
+            "POST",
+            "/v1/admin/invites",
+            json_body={"note": note, "max_uses": max_uses, "expires_days": expires_days},
+        )
+    except WardenAPIError as exc:
+        _fail(exc)
+    console.print(
+        ledger_panel(
+            f"Invite Code: [bold {EMERALD_DARK}]{res['invite_code']}[/bold {EMERALD_DARK}]\n"
+            f"Command: `warden login --invite {res['invite_code']}`\n"
+            f"Max Uses: {res['max_uses']} | Expires: {res['expires_at']}",
+            title="Private Beta Invite Created",
+            subtitle="Platform Admin",
+        )
+    )
+
+
+@admin_app.command("allow")
+def cmd_admin_allow(
+    provider: str = typer.Argument(..., help="Identity provider (e.g. github, google, *)."),
+    value: str = typer.Argument(..., help="Immutable provider subject ID, verified email, or domain."),
+    match_type: str = typer.Option("identity", "--type", help="identity | verified_email | email_domain"),
+    note: str = typer.Option("", "--note"),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Add an identity, verified email, or email domain to the private beta allowlist."""
+    client = _get_client(api_url)
+    try:
+        res = client.request(
+            "POST",
+            "/v1/admin/allowlist",
+            json_body={
+                "match_type": match_type,
+                "provider": provider,
+                "match_value": value,
+                "note": note,
+            },
+        )
+    except WardenAPIError as exc:
+        _fail(exc)
+    console.print(f"[green]Allowlisted ({match_type}) {provider}:{value} -> {res['allowlist_id']}[/green]")
+
+
+@admin_app.command("waitlist")
+def cmd_admin_waitlist(api_url: str | None = typer.Option(None, "--api-url")) -> None:
+    """List unapproved users who attempted login during private beta."""
+    client = _get_client(api_url)
+    try:
+        data = client.request("GET", "/v1/admin/waitlist")
+    except WardenAPIError as exc:
+        _fail(exc)
+    table = ledger_table("Private Beta Waitlist")
+    table.add_column("PROVIDER")
+    table.add_column("SUBJECT ID")
+    table.add_column("USERNAME")
+    table.add_column("EMAIL")
+    for w in data.get("waitlist") or []:
+        table.add_row(w["provider"], w["provider_subject"], w["username"], w.get("email") or "-")
+    console.print(table)
+
+
+@admin_tenant_app.command("suspend")
+def cmd_admin_tenant_suspend(
+    slug: str = typer.Argument(...),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Immediately suspend a tenant workspace and halt all jobs/sessions."""
+    client = _get_client(api_url)
+    try:
+        res = client.request("POST", f"/v1/admin/tenants/{slug}/status", json_body={"status": "suspended"})
+    except WardenAPIError as exc:
+        _fail(exc)
+    console.print(f"[yellow]Tenant {res['slug']} is now SUSPENDED.[/yellow]")
+
+
+@admin_tenant_app.command("activate")
+def cmd_admin_tenant_activate(
+    slug: str = typer.Argument(...),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Re-activate a suspended tenant workspace."""
+    client = _get_client(api_url)
+    try:
+        res = client.request("POST", f"/v1/admin/tenants/{slug}/status", json_body={"status": "active"})
+    except WardenAPIError as exc:
+        _fail(exc)
+    console.print(f"[green]Tenant {res['slug']} is now ACTIVE.[/green]")
+
+
+@admin_app.command("global-kill-switch")
+def cmd_admin_global_kill_switch(
+    state: str = typer.Argument(..., help="on | off"),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Platform-wide emergency kill switch halting all Rollout PR pushes across all tenants."""
+    val = state.strip().lower()
+    if val not in {"on", "off"}:
+        _fail(ValueError("State must be `on` or `off`."))
+    client = _get_client(api_url)
+    try:
+        res = client.request(
+            "POST", "/v1/admin/rollout/global-kill-switch", json_body={"enabled": val == "on"}
+        )
+    except WardenAPIError as exc:
+        _fail(exc)
+    console.print(
+        f"[bold red]GLOBAL Rollout Kill Switch:[/bold red] "
+        f"{'ON (ALL PR WRITES BLOCKED)' if res['rollout_global_kill_switch'] else 'OFF'}"
+    )
+
+
+@app.command("tui")
+def cmd_tui(
+    dark: bool | None = typer.Option(
+        None,
+        "--dark/--light",
+        help="Start in dark or light Mineral Editorial mode (toggle anytime with `t`).",
+    ),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Launch the thin remote Textual TUI backed live by api.freneticsecurity.com."""
+    from warden_platform.cli.tui import WardenRemoteTUI
+
+    client = _get_client(api_url)
+    WardenRemoteTUI(client, dark=dark).run()
+
+
+def main() -> None:
+    app()
