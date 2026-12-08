@@ -215,7 +215,8 @@ def cmd_login(
             f"Code: [bold]{user_code}[/bold]\n"
             f"Provider: {provider}\n"
             f"Privacy: Ephemeral analysis only (no source code stored). Anonymized vulnerability-pattern corpus is "
-            f"{'ON by default' if corpus_val == 'on' else 'set to OFF on sign-in'} (`warden privacy corpus on|off`).",
+            f"{'ON by default' if corpus_val == 'on' else 'set to OFF on sign-in'} (`warden privacy corpus on|off`).\n"
+            f"Details: https://freneticsecurity.com/privacy",
             title="Frenetic Warden Sign-In",
             subtitle=provider,
         )
@@ -717,7 +718,8 @@ def cmd_connect(
             "What happens next: Installing immediately runs an ephemeral snapshot, CVE match, Tier-1 scan, "
             "and code audit on EU (Helsinki) workers. Repository source code is discarded immediately after "
             "each job (never stored persistently). Only anonymized vulnerability/fix patterns are collected "
-            "by default; opt out anytime with `warden privacy corpus off`."
+            "by default; opt out anytime with `warden privacy corpus off`. "
+            "Details: https://freneticsecurity.com/privacy"
         )
     else:
         disclosure = (
@@ -1649,11 +1651,13 @@ def cmd_privacy_corpus(
     if res["contribute_anonymized_corpus"]:
         console.print(
             "[bold]Anonymized vulnerability-pattern corpus:[/bold] ON "
-            "(collects only anonymized vulnerability/fix patterns; no repository source code is stored)"
+            "(collects only anonymized vulnerability/fix patterns; no repository source code is stored — "
+            "https://freneticsecurity.com/privacy)"
         )
     else:
         console.print(
-            "[bold]Anonymized vulnerability-pattern corpus:[/bold] OFF (opted out — re-enable anytime with `warden privacy corpus on`)"
+            "[bold]Anonymized vulnerability-pattern corpus:[/bold] OFF (opted out — re-enable anytime with `warden privacy corpus on` — "
+            "https://freneticsecurity.com/privacy)"
         )
 
 

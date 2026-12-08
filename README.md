@@ -64,3 +64,4 @@ warden workspace rename "My Org"       # Rename your active workspace
 
 - Repository source code is analyzed ephemerally on EU (Helsinki) workers and discarded immediately after each job — source code is never stored persistently.
 - Anonymized vulnerability/fix pattern contribution is **ON by default** to improve remediation quality (only anonymized vulnerability/fix patterns are collected; no repository source code is stored) and can be toggled **off or on** at workspace creation (`warden login --corpus off`, `warden workspace create "My Org" --corpus off`) or anytime later (`warden privacy corpus off` / `on`).
+- Full privacy, sub-processor, and GDPR/DPA details: https://freneticsecurity.com/privacy
