@@ -34,15 +34,20 @@ from warden_platform.cli.ledger_theme import (
     INV_MUTED,
     INV_TEXT,
     LIGHT_PALETTE,
+    OCHRE_DARK,
     SEVERITY_ORDER,
     LedgerPalette,
     classify_triage_pipeline,
     format_advisory_source,
     format_fix_checklist,
     format_fix_progress,
+    format_incident_kind,
+    format_incident_state,
+    format_infra_kind,
     format_job_stage,
     format_review_status,
     format_severity_chip,
+    format_shield_status,
     format_stack_match,
     format_threat_flags,
     format_track_label,
@@ -114,14 +119,16 @@ def _save_ui_dark_pref(dark: bool) -> None:
 
 _TAB_META: list[tuple[str, str, str]] = [
     ("repos", "1", "Repos"),
-    ("advisories", "2", "Advisories"),
-    ("triage", "3", "Triage"),
-    ("fixes", "4", "Fixes"),
-    ("prs", "5", "PRs"),
+    ("infra", "2", "Infra"),
+    ("advisories", "3", "Advisories"),
+    ("triage", "4", "Triage"),
+    ("fixes", "5", "Fixes"),
+    ("prs", "6", "PRs"),
 ]
 
 _TAB_TABLE_IDS = {
     "repos": "#tbl-repos",
+    "infra": "#tbl-infra",
     "advisories": "#tbl-advisories",
     "triage": "#tbl-triage",
     "fixes": "#tbl-fixes",
@@ -137,6 +144,14 @@ _TABLE_COLUMNS: dict[str, tuple[tuple[str, str, int], ...]] = {
         ("auto_pr", "AUTO-PR (CLICK)", 24),
         ("baseline", "BASELINE", 22),
         ("updated", "UPDATED", 10),
+    ),
+    "infra": (
+        ("status", "STATUS", 14),
+        ("kind", "KIND", 12),
+        ("name", "TARGET", 26),
+        ("policy", "POLICY (CLICK)", 18),
+        ("repo", "LINKED REPO", 22),
+        ("checked", "CHECKED", 10),
     ),
     "advisories": (
         ("sev", "SEV", 10),
@@ -224,6 +239,20 @@ class LedgerDataTable(DataTable):
             app = self.app
             if isinstance(app, WardenRemoteTUI):
                 app.open_auto_pr_for_row(clicked_row)
+            return
+        if (
+            self.id == "tbl-infra"
+            and isinstance(clicked_row, int)
+            and isinstance(clicked_col, int)
+            and clicked_row >= 0
+            and 0 <= clicked_col < len(self.ordered_columns)
+            and self.ordered_columns[clicked_col].key.value == "policy"
+        ):
+            self.move_cursor(row=clicked_row, animate=False)
+            event.stop()
+            app = self.app
+            if isinstance(app, WardenRemoteTUI):
+                app.open_infra_policy_for_row(clicked_row)
             return
         await super()._on_click(event)
 
@@ -357,21 +386,24 @@ class HelpModal(ModalScreen[None]):
     def _build_help_text(pal: LedgerPalette = LIGHT_PALETTE) -> Text:
         t = Text()
         rows = [
-            ("1 – 5", "Switch views: 1 Repos · 2 Advisories · 3 Triage · 4 Fixes · 5 PRs"),
+            ("1 – 6", "Switch views: 1 Repos · 2 Infra · 3 Advisories · 4 Triage · 5 Fixes · 6 PRs"),
             ("↑ / ↓ / j / k", "Move row cursor and inspect live split detail panes"),
             ("F1  or  ?", "Toggle this keyboard shortcut reference"),
-            ("F2  or  s", "Queue immediate snapshot + CVE match + Tier-1 scan for selected repo"),
-            ("F3  or  Enter", "Open full-screen detail inspector (full reasoning, verification, diff)"),
-            ("F4  or  a", "Approve selected verified fix (on Triage or Fixes tab)"),
-            ("F5  or  o", "Open Pull Request (or preview dry-run) via Auto-PR GitHub App"),
-            ("F6  or  x", "Reject selected verified fix"),
+            ("F2  or  s", "Scan selected repo (1 Repos) OR run live Probe now (2 Infra)"),
+            ("F3  or  Enter", "Open full-screen detail inspector (reasoning, live evidence, diff)"),
+            ("F4  or  a", "Approve verified fix OR Contain active runtime incident (4 Triage)"),
+            ("F5  or  o", "Open Pull Request (Fixes) OR Remediate incident → PR (4 Triage)"),
+            ("F6  or  x", "Reject verified fix OR Release/Dismiss runtime incident (4 Triage)"),
             ("F7  or  /", "Toggle live filter bar (Esc clears & closes filter)"),
             ("F8  or  e", "Export SARIF 2.1.0 report for selected repository to local file"),
-            ("Click AUTO-PR / p", "Set up GitHub Auto-PR and configure rules for a repository"),
-            ("c   or  +", "Connect, add, or restore removed GitHub repositories"),
-            ("-   or  Del", "Remove selected repository from workspace (1 Repos; opts out of sync)"),
+            ("Click POLICY / p", "Configure Auto-PR rules (1 Repos) OR Containment policy (2 Infra)"),
+            ("c   or  +", "Connect GitHub repos (1 Repos) OR Infrastructure target (2 Infra)"),
+            ("b", "Bootstrap default Live Shield suite (K8s, Canary, LB, PG, eBPF) on 2 Infra"),
+            ("g", "Cycle 4 Triage source filter: ALL → LIVE → DRIFT → CODE"),
+            ("K   (Shift+K)", "Pause / resume untrusted sandbox execution (fail-closed kill switch)"),
+            ("-   or  Del", "Remove selected repo (1 Repos) OR infrastructure target (2 Infra)"),
             ("t", "Toggle Mineral Editorial Light / Dark mode (saved automatically)"),
-            ("r", "Refresh all views immediately (Advisories & Triage auto-refresh every 12s)"),
+            ("r", "Refresh all views immediately (auto-refreshes every 12s)"),
             ("F10 or  q", "Quit Frenetic Warden Ledger console"),
         ]
         for idx, (key, desc) in enumerate(rows):
@@ -382,9 +414,9 @@ class HelpModal(ModalScreen[None]):
         t.append("\n\n")
         t.append("Workflow: ", style=f"bold {pal.ink}")
         t.append(
-            "1 Repos (connect & Auto-PR) → 2 Advisories (live global GHSA/OSV feed + stack matches) "
-            "→ 3 Triage (live scans, Stage-1 AFFECTED/NOT_AFFECTED reasoning, repo findings) "
-            "→ 4 Fixes (verified patches) → 5 PRs (Auto-PR Pull Requests).",
+            "1 Repos (connect & Auto-PR) → 2 Infra (Live Shield posture, air-gap canary, eBPF) "
+            "→ 3 Advisories (global GHSA/OSV/KEV feed) → 4 Triage (unified runtime incidents + drift + code) "
+            "→ 5 Fixes (verified patches) → 6 PRs (Auto-PR Pull Requests).",
             style=pal.ink_muted,
         )
         return t
@@ -1351,6 +1383,480 @@ class ConnectRepoModal(ModalScreen[bool]):
         self.dismiss(self._did_connect)
 
 
+class ConnectInfraModal(ModalScreen[dict[str, Any] | None]):
+    """Connect a live infrastructure target or bootstrap the default Shield suite (`c` / `+` on 2 Infra)."""
+
+    BINDINGS = [Binding("escape", "cancel", "Cancel", priority=True)]
+
+    DEFAULT_CSS = """
+    ConnectInfraModal {
+        align: center middle;
+        background: rgba(10, 13, 12, 0.62);
+    }
+    #infra-connect-dialog {
+        width: 80;
+        height: auto;
+        max-height: 90%;
+        overflow-y: auto;
+        background: $ledger-surface;
+        color: $ledger-ink;
+        border: solid $ledger-border;
+        border-title-color: $ledger-ink;
+        border-title-style: bold;
+        border-title-background: $ledger-surface;
+        border-subtitle-color: $ledger-ink-muted;
+        border-subtitle-background: $ledger-surface;
+        padding: 1 2;
+    }
+    .infra-kind-row {
+        height: auto;
+        margin-top: 0;
+    }
+    .infra-kind-btn {
+        background: $ledger-subtle;
+        color: $ledger-ink;
+        border: solid $ledger-border;
+        margin-right: 1;
+        min-width: 14;
+    }
+    .infra-kind-btn.selected {
+        background: $ledger-btn-inv-bg;
+        color: $ledger-btn-inv-fg;
+        border: solid $ledger-btn-inv-bg;
+        text-style: bold;
+    }
+    .infra-field-label {
+        margin-top: 1;
+        color: $ledger-ink-muted;
+        text-style: bold;
+    }
+    #infra-connect-status {
+        margin-top: 1;
+        height: auto;
+    }
+    #infra-connect-footer {
+        height: auto;
+        margin-top: 1;
+        align: right middle;
+    }
+    #btn-infra-save {
+        background: #1E6B52;
+        color: #FFFFFF;
+        border: none;
+        margin-right: 1;
+    }
+    #btn-infra-bootstrap-modal {
+        background: $ledger-subtle;
+        color: $ledger-ink;
+        border: solid $ledger-border;
+        margin-right: 1;
+    }
+    #btn-infra-cancel {
+        background: $ledger-surface;
+        color: $ledger-ink-muted;
+        border: solid $ledger-border;
+    }
+    """
+
+    _KINDS: tuple[tuple[str, str], ...] = (
+        ("k8s_cluster", "K8s Cluster"),
+        ("upcloud_lb", "UpCloud LB"),
+        ("upcloud_pg", "UpCloud PG"),
+        ("ebpf_sensor", "eBPF Sensor"),
+        ("app_telemetry", "Telemetry"),
+        ("github_app", "GitHub App"),
+    )
+
+    def __init__(self, *, default_repo_id: str | None = None) -> None:
+        super().__init__()
+        self._kind: str = "k8s_cluster"
+        self._mode: str = "observe"
+        self._default_repo_id = default_repo_id
+
+    def compose(self) -> ComposeResult:
+        card = Vertical(id="infra-connect-dialog")
+        card.border_title = "■ Connect Live Infrastructure Target"
+        card.border_subtitle = "Multi-tenant · Encrypted credentials"
+        with card:
+            yield Static("Target type", classes="infra-field-label")
+            with Horizontal(classes="infra-kind-row"):
+                for k, lbl in self._KINDS[:3]:
+                    yield Button(lbl, id=f"btn-kind-{k}", classes="infra-kind-btn")
+            with Horizontal(classes="infra-kind-row"):
+                for k, lbl in self._KINDS[3:]:
+                    yield Button(lbl, id=f"btn-kind-{k}", classes="infra-kind-btn")
+            yield Static("Target display name", classes="infra-field-label")
+            yield Input(placeholder="e.g. prod-eks-eu-central or prod-tetragon", id="inp-infra-name")
+            yield Static("Endpoint / API URL or UpCloud UUID (if remote)", classes="infra-field-label")
+            yield Input(placeholder="https://k8s.example.com:6443 or https://api.example.com or UUID", id="inp-infra-endpoint")
+            yield Static("Read-only Bearer / UpCloud API token (optional, AES-256-GCM encrypted)", classes="infra-field-label")
+            yield Input(placeholder="Leave blank for eBPF sensor (mints token) or public HTTPS probe", password=True, id="inp-infra-token")
+            yield Static("Manifest path in linked repo (for Git-vs-Live drift & PRs)", classes="infra-field-label")
+            yield Input(placeholder="infra/upcloud/k8s/platform.yaml", id="inp-infra-manifest")
+            yield Static("Containment policy", classes="infra-field-label")
+            with Horizontal(classes="infra-kind-row"):
+                yield Button("Observe only", id="btn-imode-observe", classes="infra-kind-btn")
+                yield Button("Auto-contain", id="btn-imode-auto_contain", classes="infra-kind-btn")
+            yield Static("", id="infra-connect-status")
+            with Horizontal(id="infra-connect-footer"):
+                yield Button("Bootstrap Default Suite", id="btn-infra-bootstrap-modal")
+                yield Button("Connect Target", id="btn-infra-save")
+                yield Button("Cancel (Esc)", id="btn-infra-cancel")
+
+    def on_mount(self) -> None:
+        self._sync_selection()
+
+    def _sync_selection(self) -> None:
+        for k, _ in self._KINDS:
+            self.query_one(f"#btn-kind-{k}", Button).set_class(self._kind == k, "selected")
+        self.query_one("#btn-imode-observe", Button).set_class(self._mode == "observe", "selected")
+        self.query_one("#btn-imode-auto_contain", Button).set_class(self._mode == "auto_contain", "selected")
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+    @on(Button.Pressed)
+    def _handle_btn(self, event: Button.Pressed) -> None:
+        bid = event.button.id or ""
+        if bid.startswith("btn-kind-"):
+            self._kind = bid[len("btn-kind-") :]
+            self._sync_selection()
+        elif bid == "btn-imode-observe":
+            self._mode = "observe"
+            self._sync_selection()
+        elif bid == "btn-imode-auto_contain":
+            self._mode = "auto_contain"
+            self._sync_selection()
+        elif bid == "btn-infra-bootstrap-modal":
+            self.dismiss({"_action": "bootstrap"})
+        elif bid == "btn-infra-cancel":
+            self.dismiss(None)
+        elif bid == "btn-infra-save":
+            name = self.query_one("#inp-infra-name", Input).value.strip()
+            ep = self.query_one("#inp-infra-endpoint", Input).value.strip()
+            tok = self.query_one("#inp-infra-token", Input).value.strip()
+            manifest = self.query_one("#inp-infra-manifest", Input).value.strip()
+            if not name:
+                self.query_one("#infra-connect-status", Static).update(
+                    Text("Please enter a target display name.", style=f"bold {CLAY}")
+                )
+                return
+            cfg_map: dict[str, Any] = {}
+            creds_map: dict[str, Any] = {}
+            if self._kind == "k8s_cluster":
+                if ep:
+                    cfg_map["api_server_url"] = ep
+                if tok:
+                    creds_map["bearer_token"] = tok
+            elif self._kind == "upcloud_lb":
+                if ep.startswith(("http://", "https://")):
+                    cfg_map["endpoint_url"] = ep
+                elif ep:
+                    cfg_map["lb_uuid"] = ep
+                if tok:
+                    creds_map["upcloud_token"] = tok
+            elif self._kind == "upcloud_pg":
+                if ep:
+                    cfg_map["db_uuid"] = ep
+                if tok:
+                    creds_map["upcloud_token"] = tok
+            body: dict[str, Any] = {
+                "name": name,
+                "target_kind": self._kind,
+                "containment_mode": self._mode,
+                "manifest_path": manifest,
+                "config": cfg_map,
+                "credentials": creds_map,
+            }
+            if self._default_repo_id:
+                body["repo_id"] = self._default_repo_id
+            self.dismiss({"_action": "create", "payload": body})
+
+
+class InfraPolicyModal(ModalScreen[dict[str, Any] | None]):
+    """Configure containment policy, pause state, or rotate eBPF token (`p` / click POLICY on 2 Infra)."""
+
+    BINDINGS = [Binding("escape", "cancel", "Cancel", priority=True)]
+
+    DEFAULT_CSS = """
+    InfraPolicyModal {
+        align: center middle;
+        background: rgba(10, 13, 12, 0.62);
+    }
+    #infra-policy-dialog {
+        width: 72;
+        height: auto;
+        background: $ledger-surface;
+        color: $ledger-ink;
+        border: solid $ledger-border;
+        border-title-color: $ledger-ink;
+        border-title-style: bold;
+        border-title-background: $ledger-surface;
+        border-subtitle-color: $ledger-ink-muted;
+        border-subtitle-background: $ledger-surface;
+        padding: 1 2;
+    }
+    .ipol-section {
+        margin-top: 1;
+        color: $ledger-ink-muted;
+        text-style: bold;
+    }
+    .ipol-row {
+        height: auto;
+    }
+    .ipol-opt {
+        background: $ledger-subtle;
+        color: $ledger-ink;
+        border: solid $ledger-border;
+        margin-right: 1;
+        min-width: 18;
+    }
+    .ipol-opt.selected {
+        background: $ledger-btn-inv-bg;
+        color: $ledger-btn-inv-fg;
+        border: solid $ledger-btn-inv-bg;
+        text-style: bold;
+    }
+    #ipol-footer {
+        height: auto;
+        margin-top: 1;
+        align: right middle;
+    }
+    #btn-ipol-save {
+        background: #1E6B52;
+        color: #FFFFFF;
+        border: none;
+        margin-right: 1;
+    }
+    #btn-ipol-rotate {
+        background: $ledger-subtle;
+        color: $ledger-ink;
+        border: solid $ledger-border;
+        margin-right: 1;
+    }
+    #btn-ipol-cancel {
+        background: $ledger-surface;
+        color: $ledger-ink-muted;
+        border: solid $ledger-border;
+    }
+    """
+
+    def __init__(self, target: dict[str, Any]) -> None:
+        super().__init__()
+        self._target = target
+        self._mode = str(target.get("containment_mode") or "observe").lower()
+        if self._mode not in {"observe", "auto_contain"}:
+            self._mode = "observe"
+        self._enabled = bool(target.get("enabled", True))
+        self._is_ebpf = str(target.get("target_kind") or "") == "ebpf_sensor"
+
+    def compose(self) -> ComposeResult:
+        card = Vertical(id="infra-policy-dialog")
+        card.border_title = "■ Infrastructure Shield Policy"
+        card.border_subtitle = str(self._target.get("target_key") or self._target.get("name") or "-")
+        with card:
+            yield Static("Response mode on CRITICAL breach", classes="ipol-section")
+            with Horizontal(classes="ipol-row"):
+                yield Button("Observe only", id="btn-ipol-observe", classes="ipol-opt")
+                yield Button("Auto-contain", id="btn-ipol-auto_contain", classes="ipol-opt")
+            yield Static("Monitoring state", classes="ipol-section")
+            with Horizontal(classes="ipol-row"):
+                yield Button("Enabled", id="btn-ipol-enabled", classes="ipol-opt")
+                yield Button("Paused", id="btn-ipol-paused", classes="ipol-opt")
+            with Horizontal(id="ipol-footer"):
+                if self._is_ebpf:
+                    yield Button("Rotate Sensor Token", id="btn-ipol-rotate")
+                yield Button("Save Policy", id="btn-ipol-save")
+                yield Button("Cancel (Esc)", id="btn-ipol-cancel")
+
+    def on_mount(self) -> None:
+        self._sync()
+
+    def _sync(self) -> None:
+        self.query_one("#btn-ipol-observe", Button).set_class(self._mode == "observe", "selected")
+        self.query_one("#btn-ipol-auto_contain", Button).set_class(self._mode == "auto_contain", "selected")
+        self.query_one("#btn-ipol-enabled", Button).set_class(self._enabled, "selected")
+        self.query_one("#btn-ipol-paused", Button).set_class(not self._enabled, "selected")
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+    @on(Button.Pressed)
+    def _pressed(self, event: Button.Pressed) -> None:
+        bid = event.button.id or ""
+        if bid == "btn-ipol-observe":
+            self._mode = "observe"
+            self._sync()
+        elif bid == "btn-ipol-auto_contain":
+            self._mode = "auto_contain"
+            self._sync()
+        elif bid == "btn-ipol-enabled":
+            self._enabled = True
+            self._sync()
+        elif bid == "btn-ipol-paused":
+            self._enabled = False
+            self._sync()
+        elif bid == "btn-ipol-rotate":
+            self.dismiss({"containment_mode": self._mode, "enabled": self._enabled, "rotate_sensor_token": True})
+        elif bid == "btn-ipol-save":
+            self.dismiss({"containment_mode": self._mode, "enabled": self._enabled})
+        elif bid == "btn-ipol-cancel":
+            self.dismiss(None)
+
+
+class RemoveInfraModal(ModalScreen[bool]):
+    """Safe confirmation modal before removing an infrastructure target (`-` / `Del` on 2 Infra)."""
+
+    BINDINGS = [Binding("escape", "cancel", "Cancel", priority=True)]
+
+    DEFAULT_CSS = """
+    RemoveInfraModal {
+        align: center middle;
+        background: rgba(10, 13, 12, 0.62);
+    }
+    #remove-infra-dialog {
+        width: 68;
+        height: auto;
+        background: $ledger-surface;
+        color: $ledger-ink;
+        border: solid $ledger-border;
+        border-title-color: $ledger-ink;
+        border-title-style: bold;
+        border-title-background: $ledger-surface;
+        padding: 1 2;
+    }
+    #remove-infra-footer {
+        height: auto;
+        margin-top: 1;
+        align: right middle;
+    }
+    #btn-rinfra-confirm {
+        background: #A83226;
+        color: #FFFFFF;
+        border: none;
+        margin-right: 1;
+    }
+    #btn-rinfra-cancel {
+        background: $ledger-surface;
+        color: $ledger-ink;
+        border: solid $ledger-border;
+    }
+    """
+
+    def __init__(self, target: dict[str, Any]) -> None:
+        super().__init__()
+        self._target = target
+
+    def compose(self) -> ComposeResult:
+        pal = get_palette(bool(getattr(self.app, "_dark_mode", False)))
+        name = str(self._target.get("name") or self._target.get("target_key") or "-")
+        card = Vertical(id="remove-infra-dialog")
+        card.border_title = "■ Remove Infrastructure Target"
+        card.border_subtitle = str(self._target.get("target_kind") or "")
+        body = Text()
+        body.append("Remove ", style=pal.ink)
+        body.append(name, style=f"bold {pal.ink}")
+        body.append(" from Live Shield monitoring?\n\n", style=pal.ink)
+        body.append(
+            "Deletes encrypted target credentials and probe history. Any sensor token for this target is invalidated immediately.",
+            style=pal.ink_muted,
+        )
+        with card:
+            yield Static(body)
+            with Horizontal(id="remove-infra-footer"):
+                yield Button("Remove Target", id="btn-rinfra-confirm")
+                yield Button("Cancel (Esc)", id="btn-rinfra-cancel")
+
+    def action_cancel(self) -> None:
+        self.dismiss(False)
+
+    @on(Button.Pressed, "#btn-rinfra-confirm")
+    def _confirm(self) -> None:
+        self.dismiss(True)
+
+    @on(Button.Pressed, "#btn-rinfra-cancel")
+    def _cancel(self) -> None:
+        self.dismiss(False)
+
+
+class ContainIncidentModal(ModalScreen[dict[str, str] | None]):
+    """Reversible containment picker for a runtime/drift incident (`F4` / `a` on 4 Triage)."""
+
+    BINDINGS = [Binding("escape", "cancel", "Cancel", priority=True)]
+
+    DEFAULT_CSS = """
+    ContainIncidentModal {
+        align: center middle;
+        background: rgba(10, 13, 12, 0.62);
+    }
+    #contain-dialog {
+        width: 74;
+        height: auto;
+        background: $ledger-surface;
+        color: $ledger-ink;
+        border: solid $ledger-border;
+        border-title-color: $ledger-ink;
+        border-title-style: bold;
+        border-title-background: $ledger-surface;
+        padding: 1 2;
+    }
+    #contain-buttons {
+        height: auto;
+        margin-top: 1;
+    }
+    .contain-btn {
+        background: #A83226;
+        color: #FFFFFF;
+        border: none;
+        margin-right: 1;
+    }
+    #btn-contain-cancel {
+        background: $ledger-surface;
+        color: $ledger-ink-muted;
+        border: solid $ledger-border;
+        margin-top: 1;
+    }
+    """
+
+    def __init__(self, incident: dict[str, Any]) -> None:
+        super().__init__()
+        self._inc = incident
+
+    def compose(self) -> ComposeResult:
+        pal = get_palette(bool(getattr(self.app, "_dark_mode", False)))
+        card = Vertical(id="contain-dialog")
+        card.border_title = "■ Contain Runtime Incident"
+        card.border_subtitle = str(self._inc.get("rule_id") or "")
+        body = Text()
+        body.append(f"{self._inc.get('title') or '-'}\n\n", style=f"bold {pal.ink}")
+        body.append(
+            "Choose a low-blast-radius, reversible containment action (reversals logged under F6 Release):",
+            style=pal.ink_muted,
+        )
+        ev = self._inc.get("evidence") or {}
+        has_sid = bool(ev.get("session_id"))
+        with card:
+            yield Static(body)
+            with Horizontal(id="contain-buttons"):
+                yield Button("Pause Sandbox", id="btn-act-pause_sandbox", classes="contain-btn")
+                yield Button("Rollout Kill Switch", id="btn-act-enable_rollout_kill_switch", classes="contain-btn")
+                if has_sid:
+                    yield Button("Revoke Session", id="btn-act-revoke_session", classes="contain-btn")
+            yield Button("Cancel (Esc)", id="btn-contain-cancel")
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+    @on(Button.Pressed)
+    def _pressed(self, event: Button.Pressed) -> None:
+        bid = event.button.id or ""
+        if bid.startswith("btn-act-"):
+            act = bid[len("btn-act-") :]
+            self.dismiss({"action": act, "reason": f"Operator containment via TUI for {self._inc.get('rule_id', '')}"})
+        elif bid == "btn-contain-cancel":
+            self.dismiss(None)
+
+
 def _kv_line(
     out: Text,
     label: str,
@@ -1377,10 +1883,11 @@ class WardenRemoteTUI(App[None]):
 
     BINDINGS = [
         Binding("1", "tab_repos", "Repositories", show=False),
-        Binding("2", "tab_advisories", "Advisories", show=False),
-        Binding("3", "tab_triage", "Triage", show=False),
-        Binding("4", "tab_fixes", "Fixes", show=False),
-        Binding("5", "tab_prs", "Pull requests", show=False),
+        Binding("2", "tab_infra", "Infra", show=False),
+        Binding("3", "tab_advisories", "Advisories", show=False),
+        Binding("4", "tab_triage", "Triage", show=False),
+        Binding("5", "tab_fixes", "Fixes", show=False),
+        Binding("6", "tab_prs", "Pull requests", show=False),
         Binding("f1", "help", "Help", priority=True),
         Binding("question_mark", "help", "Help", show=False),
         Binding("f2", "scan_selected", "Scan", priority=True),
@@ -1401,10 +1908,13 @@ class WardenRemoteTUI(App[None]):
         Binding("e", "export_sarif", "SARIF", show=False),
         Binding("f9", "policy_selected", "Policy", priority=True),
         Binding("p", "policy_selected", "Policy", show=False),
-        Binding("c", "connect_repos", "Add repo", show=False),
-        Binding("plus", "connect_repos", "Add repo", show=False),
-        Binding("minus", "remove_repo_selected", "Remove repo", show=False),
-        Binding("delete", "remove_repo_selected", "Remove repo", show=False),
+        Binding("c", "connect_repos", "Connect", show=False),
+        Binding("plus", "connect_repos", "Connect", show=False),
+        Binding("b", "bootstrap_infra", "Bootstrap Shield", show=False),
+        Binding("g", "cycle_triage_source", "Triage source filter", show=False),
+        Binding("K", "toggle_sandbox_pause", "Pause/resume sandbox", show=False),
+        Binding("minus", "remove_repo_selected", "Remove", show=False),
+        Binding("delete", "remove_repo_selected", "Remove", show=False),
         Binding("t", "toggle_theme", "Theme", show=False),
         Binding("v", "cycle_audit_severity", "Severity filter", show=False),
         Binding("left_square_bracket", "prev_audits_page", "Prev audits page", show=False),
@@ -1704,6 +2214,10 @@ class WardenRemoteTUI(App[None]):
         # Cached API state
         self._session: dict[str, Any] = {}
         self._repos: list[dict[str, Any]] = []
+        self._infra_targets: list[dict[str, Any]] = []
+        self._incidents: list[dict[str, Any]] = []
+        self._shield_summary: dict[str, Any] = {}
+        self._triage_source_filter: str | None = None
         self._ignored_repos: list[dict[str, Any]] = []
         self._repo_quota: tuple[int, int | None] = (0, None)
         self._repos_by_id: dict[str, dict[str, Any]] = {}
@@ -1734,6 +2248,7 @@ class WardenRemoteTUI(App[None]):
         # Currently displayed (filtered + sorted) rows per tab
         self._shown_rows: dict[str, list[dict[str, Any]]] = {
             "repos": [],
+            "infra": [],
             "advisories": [],
             "triage": [],
             "fixes": [],
@@ -1779,6 +2294,7 @@ class WardenRemoteTUI(App[None]):
             with Vertical(id="ledger-table-card"):
                 with ContentSwitcher(initial="tbl-triage", id="view-switcher"):
                     yield LedgerDataTable(id="tbl-repos", cursor_type="row", zebra_stripes=True)
+                    yield LedgerDataTable(id="tbl-infra", cursor_type="row", zebra_stripes=True)
                     yield LedgerDataTable(id="tbl-advisories", cursor_type="row", zebra_stripes=True)
                     yield LedgerDataTable(id="tbl-triage", cursor_type="row", zebra_stripes=True)
                     yield LedgerDataTable(id="tbl-fixes", cursor_type="row", zebra_stripes=True)
@@ -1793,15 +2309,24 @@ class WardenRemoteTUI(App[None]):
                 with VerticalScroll(id="detail-right", classes="detail-card"):
                     yield Static("", id="detail-right-body", classes="detail-body")
 
-        # 5. Bottom context-aware F-key action bar (Auto-PR lives directly in the Repos list!)
+        # 5. Bottom context-aware F-key action bar
         with Horizontal(id="action-bar"):
             yield ActionChip("c", "Add repo", "connect_repos", id="chip-connect")
             yield ActionChip("-", "Remove", "remove_repo_selected", id="chip-remove")
+            yield ActionChip("c", "Connect infra", "connect_repos", id="chip-infra-add")
+            yield ActionChip("b", "Bootstrap", "bootstrap_infra", id="chip-infra-bootstrap")
+            yield ActionChip("F2", "Probe", "scan_selected", primary=True, id="chip-infra-probe")
+            yield ActionChip("p", "Policy", "policy_selected", id="chip-infra-policy")
+            yield ActionChip("K", "Sandbox", "toggle_sandbox_pause", id="chip-sandbox-pause")
             yield ActionChip("F2", "Scan", "scan_selected", id="chip-scan")
             yield ActionChip("F3", "Detail", "show_detail", id="chip-detail")
             yield ActionChip("F4", "Approve", "approve_selected", id="chip-approve")
             yield ActionChip("F5", "Open PR", "open_pr_selected", primary=True, id="chip-open-pr")
             yield ActionChip("F6", "Reject", "reject_selected", id="chip-reject")
+            yield ActionChip("F4", "Contain", "approve_selected", id="chip-inc-contain")
+            yield ActionChip("F5", "Remediate", "open_pr_selected", primary=True, id="chip-inc-remediate")
+            yield ActionChip("F6", "Release", "reject_selected", id="chip-inc-release")
+            yield ActionChip("g", "Source", "cycle_triage_source", id="chip-source")
             yield ActionChip("F7", "Filter", "toggle_filter", id="chip-filter")
             yield ActionChip("F8", "SARIF", "export_sarif", id="chip-sarif")
             yield ActionChip("F1", "Help", "help", id="chip-help")
@@ -1825,10 +2350,29 @@ class WardenRemoteTUI(App[None]):
         self.set_interval(12.0, self._maybe_auto_refresh)
 
     def _sync_action_bar_for_tab(self) -> None:
+        triage_chips = {"chip-detail", "chip-source", "chip-filter", "chip-help", "chip-quit"}
+        rec = self._selected_record() if self._active_tab == "triage" else None
+        if rec and rec.get("_kind") == "incident":
+            triage_chips |= {"chip-inc-contain", "chip-inc-remediate", "chip-inc-release"}
+        else:
+            triage_chips |= {"chip-approve", "chip-open-pr", "chip-reject"}
+
         visible_by_tab: dict[str, set[str]] = {
             "repos": {"chip-connect", "chip-remove", "chip-scan", "chip-sarif", "chip-filter", "chip-help", "chip-quit"},
+            "infra": {
+                "chip-infra-add",
+                "chip-infra-bootstrap",
+                "chip-infra-probe",
+                "chip-infra-policy",
+                "chip-remove",
+                "chip-sandbox-pause",
+                "chip-detail",
+                "chip-filter",
+                "chip-help",
+                "chip-quit",
+            },
             "advisories": {"chip-scan", "chip-detail", "chip-filter", "chip-help", "chip-quit"},
-            "triage": {"chip-detail", "chip-approve", "chip-open-pr", "chip-reject", "chip-filter", "chip-help", "chip-quit"},
+            "triage": triage_chips,
             "fixes": {"chip-detail", "chip-approve", "chip-open-pr", "chip-reject", "chip-filter", "chip-help", "chip-quit"},
             "prs": {"chip-detail", "chip-filter", "chip-help", "chip-quit"},
         }
@@ -1866,7 +2410,7 @@ class WardenRemoteTUI(App[None]):
     def _maybe_auto_refresh(self) -> None:
         if (
             len(self.screen_stack) == 1
-            and self._active_tab in {"repos", "advisories", "triage", "fixes", "prs"}
+            and self._active_tab in {"repos", "infra", "advisories", "triage", "fixes", "prs"}
             and (self._refresh_worker is None or self._refresh_worker.is_finished)
         ):
             self.action_refresh()
@@ -1883,6 +2427,8 @@ class WardenRemoteTUI(App[None]):
         await asyncio.gather(
             self._load_session(),
             self._load_repos(),
+            self._load_infra(),
+            self._load_incidents(),
             self._load_advisories(),
             self._load_audits(),
             self._load_triage(),
@@ -1895,11 +2441,53 @@ class WardenRemoteTUI(App[None]):
             data = await asyncio.to_thread(self.api.request, "GET", "/v1/auth/whoami")
             if isinstance(data, dict):
                 self._session = data
+                if isinstance(data.get("shield"), dict):
+                    self._shield_summary = data["shield"]
         except Exception:
             pass
         self._update_top_status()
-        if self._active_tab == "repos":
+        if self._active_tab in {"repos", "infra"}:
             self._update_table_chrome()
+
+    async def _load_infra(self) -> None:
+        try:
+            data = await asyncio.to_thread(self.api.request, "GET", "/v1/infra/targets")
+            if isinstance(data, dict):
+                self._infra_targets = data.get("targets") or []
+                if isinstance(data.get("shield"), dict):
+                    self._shield_summary = data["shield"]
+            else:
+                self._infra_targets = []
+        except Exception:
+            # Older API servers or mocks without Shield endpoints stay silently empty
+            self._infra_targets = []
+        self._render_infra_table()
+        self._update_nav_tabs()
+        self._update_top_status()
+        self._render_summary_ribbon()
+        if self._active_tab == "infra":
+            self._render_detail_panes()
+
+    async def _load_incidents(self) -> None:
+        try:
+            data = await asyncio.to_thread(
+                self.api.request, "GET", "/v1/incidents", params={"limit": "100"}
+            )
+            if isinstance(data, dict):
+                self._incidents = data.get("incidents") or []
+                if isinstance(data.get("shield"), dict):
+                    self._shield_summary = data["shield"]
+            else:
+                self._incidents = []
+        except Exception:
+            self._incidents = []
+        self._render_triage_table()
+        self._update_nav_tabs()
+        self._update_top_status()
+        self._render_summary_ribbon()
+        if self._active_tab == "triage":
+            self._sync_action_bar_for_tab()
+            self._render_detail_panes()
 
     async def _load_repos(self) -> None:
         try:
@@ -2220,81 +2808,106 @@ class WardenRemoteTUI(App[None]):
         return None
 
     def _build_unified_triage_items(self) -> list[dict[str, Any]]:
-        """Merge `/v1/triage` pipeline jobs + unlinked open `/v1/audits` findings (MEDIUM+ or KEV/Malware)."""
+        """Merge live runtime/drift incidents + `/v1/triage` jobs + open `/v1/audits` findings."""
         findings_by_id = {str(f.get("id") or ""): f for f in self._audits if f.get("id")}
         covered_findings: set[str] = set()
         merged: list[dict[str, Any]] = []
+        src_filter = self._triage_source_filter  # None | "LIVE" | "DRIFT" | "CODE"
 
         def _meets_triage_threshold(item: dict[str, Any]) -> bool:
             sev = str(item.get("severity") or "").strip().upper()
             if self._audits_severity_filter:
                 return sev == self._audits_severity_filter
+            if item.get("_kind") == "incident":
+                return True
             if item.get("kev_listed") or item.get("is_malware"):
                 return True
             if sev in {"CRITICAL", "HIGH", "MEDIUM"}:
                 return True
             if sev in {"LOW", "INFO"}:
                 return False
-            # Keep repo-level pipeline jobs (REPO_SNAPSHOT, TIER1_AUDIT, CODE_AUDIT, BASELINE_CHECK, ROLLOUT_PR)
             return item.get("_kind") == "job" and str(item.get("job_type") or "").upper() not in {
                 "CVE_TRIAGE",
                 "REMEDIATION",
+                "INCIDENT_REMEDIATION",
             }
 
-        for j in self._triage:
-            row = dict(j)
-            row["_kind"] = "job"
-            fid = str(row.get("finding_id") or "")
-            if fid:
-                covered_findings.add(fid)
-                linked = findings_by_id.get(fid)
-                if linked:
-                    row.setdefault("file_path", linked.get("file_path") or "")
-                    row.setdefault("line_number", linked.get("line_number") or 0)
-                    row.setdefault("source_track", linked.get("source_track") or "")
-                    row.setdefault("redacted_snippet", linked.get("redacted_snippet") or "")
-            for rel_fid in row.get("related_finding_ids") or []:
-                if rel_fid:
-                    covered_findings.add(str(rel_fid))
-            if _meets_triage_threshold(row):
-                merged.append(row)
+        # 1. Live runtime incidents & infrastructure drift (pinned above code findings)
+        if src_filter in {None, "LIVE", "DRIFT"}:
+            for inc in self._incidents:
+                inc_kind = str(inc.get("incident_kind") or "drift").lower()
+                inc_st = str(inc.get("status") or "ACTIVE").upper()
+                if inc_st in {"RESOLVED", "DISMISSED"} and src_filter is None:
+                    continue
+                if src_filter == "LIVE" and inc_kind == "drift":
+                    continue
+                if src_filter == "DRIFT" and inc_kind != "drift":
+                    continue
+                row = dict(inc)
+                row["_kind"] = "incident"
+                row["advisory_id"] = str(inc.get("rule_id") or "")
+                row["repo_slug"] = str(inc.get("repo_slug") or inc.get("target_name") or "-")
+                row["fix_id"] = str(inc.get("linked_fix_id") or "")
+                row["finding_id"] = str(inc.get("linked_finding_id") or "")
+                row["updated_at"] = inc.get("last_seen_at") or inc.get("updated_at")
+                if _meets_triage_threshold(row):
+                    merged.append(row)
 
-        for f in self._audits:
-            fid = str(f.get("id") or "")
-            if fid and fid in covered_findings:
-                continue
-            rid = str(f.get("repo_id") or "")
-            rule = str(f.get("advisory_id") or f.get("rule_id") or "")
-            candidate = {
-                "_kind": "finding",
-                "id": fid,
-                "finding_id": fid,
-                "job_type": "",
-                "source_track": str(f.get("source_track") or ""),
-                "status": "OPEN",
-                "triage_verdict": "",
-                "severity": str(f.get("severity") or ""),
-                "kev_listed": bool(f.get("kev_listed", False)),
-                "is_malware": bool(f.get("is_malware", False) or rule.upper().startswith("MAL-")),
-                "repo_id": rid,
-                "repo_slug": self._repo_slug_for(rid),
-                "advisory_id": rule,
-                "rule_id": rule,
-                "title": str(f.get("title") or ""),
-                "summary": str(f.get("description") or ""),
-                "file_path": str(f.get("file_path") or ""),
-                "line_number": int(f.get("line_number") or 0),
-                "manifest_path": str(f.get("file_path") or ""),
-                "redacted_snippet": str(f.get("redacted_snippet") or ""),
-                "commit_sha": str(f.get("commit_sha") or ""),
-                "attempts": 0,
-                "max_attempts": 0,
-                "outcome": {},
-                "created_at": f.get("created_at"),
-                "updated_at": f.get("updated_at") or f.get("created_at"),
-            }
-            if _meets_triage_threshold(candidate):
-                merged.append(candidate)
+        if src_filter in {None, "CODE"}:
+            for j in self._triage:
+                row = dict(j)
+                row["_kind"] = "job"
+                fid = str(row.get("finding_id") or "")
+                if fid:
+                    covered_findings.add(fid)
+                    linked = findings_by_id.get(fid)
+                    if linked:
+                        row.setdefault("file_path", linked.get("file_path") or "")
+                        row.setdefault("line_number", linked.get("line_number") or 0)
+                        row.setdefault("source_track", linked.get("source_track") or "")
+                        row.setdefault("redacted_snippet", linked.get("redacted_snippet") or "")
+                for rel_fid in row.get("related_finding_ids") or []:
+                    if rel_fid:
+                        covered_findings.add(str(rel_fid))
+                if _meets_triage_threshold(row):
+                    merged.append(row)
+
+            for f in self._audits:
+                fid = str(f.get("id") or "")
+                if fid and fid in covered_findings:
+                    continue
+                rid = str(f.get("repo_id") or "")
+                rule = str(f.get("advisory_id") or f.get("rule_id") or "")
+                candidate = {
+                    "_kind": "finding",
+                    "id": fid,
+                    "finding_id": fid,
+                    "job_type": "",
+                    "source_track": str(f.get("source_track") or ""),
+                    "status": "OPEN",
+                    "triage_verdict": "",
+                    "severity": str(f.get("severity") or ""),
+                    "kev_listed": bool(f.get("kev_listed", False)),
+                    "is_malware": bool(f.get("is_malware", False) or rule.upper().startswith("MAL-")),
+                    "repo_id": rid,
+                    "repo_slug": self._repo_slug_for(rid),
+                    "advisory_id": rule,
+                    "rule_id": rule,
+                    "title": str(f.get("title") or ""),
+                    "summary": str(f.get("description") or ""),
+                    "file_path": str(f.get("file_path") or ""),
+                    "line_number": int(f.get("line_number") or 0),
+                    "manifest_path": str(f.get("file_path") or ""),
+                    "redacted_snippet": str(f.get("redacted_snippet") or ""),
+                    "commit_sha": str(f.get("commit_sha") or ""),
+                    "attempts": 0,
+                    "max_attempts": 0,
+                    "outcome": {},
+                    "created_at": f.get("created_at"),
+                    "updated_at": f.get("updated_at") or f.get("created_at"),
+                }
+                if _meets_triage_threshold(candidate):
+                    merged.append(candidate)
 
         def _sort_key(item: dict[str, Any]) -> tuple[int, int, int, str, str]:
             st = str(item.get("status") or "").upper()
@@ -2302,7 +2915,13 @@ class WardenRemoteTUI(App[None]):
             has_fx = self._resolve_fix_for_triage_item(item) is not None
             emergency_rank = 0 if (item.get("is_malware") or item.get("kev_listed")) else 1
             sev_rank = SEVERITY_ORDER.get(str(item.get("severity") or "").upper(), 9)
-            if st == "RUNNING":
+            if item.get("_kind") == "incident":
+                inc_kind = str(item.get("incident_kind") or "drift").lower()
+                if st in {"ACTIVE", "CONTAINED"}:
+                    bucket = -2 if inc_kind != "drift" else -1
+                else:
+                    bucket = 7
+            elif st == "RUNNING":
                 bucket = 0
             elif st == "QUEUED":
                 bucket = 1
@@ -2327,6 +2946,51 @@ class WardenRemoteTUI(App[None]):
         merged.sort(key=_sort_key)
         self._unified_triage = merged
         return merged
+
+    def _render_infra_table(self) -> None:
+        selected_id, prev_row, prev_scroll_y, prev_scroll_x = self._capture_selection("infra")
+        tbl = self._prepare_table_for_rows("infra")
+        pal = self._pal
+        shown: list[dict[str, Any]] = []
+        for t in self._infra_targets:
+            kind_lbl = format_infra_kind(t.get("target_kind"))
+            pol = str(t.get("containment_mode") or "observe")
+            if not self._matches_filter(
+                t.get("name"),
+                t.get("target_key"),
+                t.get("target_kind"),
+                kind_lbl,
+                t.get("status"),
+                pol,
+                t.get("repo_slug"),
+                t.get("last_summary"),
+            ):
+                continue
+            shown.append(t)
+            if not t.get("enabled", True):
+                pol_cell = _cell_text("○ Paused ▸", 18, style=pal.ink_muted)
+            elif pol == "auto_contain":
+                pol_cell = _cell_text("● Auto-contain ▸", 18, style=pal.emerald)
+            else:
+                pol_cell = _cell_text("○ Observe ▸", 18, style=pal.ochre)
+            tbl.add_row(
+                format_shield_status(t.get("status"), on_dark=self._dark_mode),
+                _cell_text(kind_lbl, 12),
+                _cell_text(t.get("name") or t.get("target_key") or "-", 26),
+                pol_cell,
+                _cell_text(t.get("repo_slug") or "-", 22),
+                _cell_text(relative_time(t.get("last_checked_at")), 10),
+            )
+
+        self._restore_selection(
+            "infra",
+            tbl,
+            shown,
+            selected_id=selected_id,
+            prev_row=prev_row,
+            prev_scroll_y=prev_scroll_y,
+            prev_scroll_x=prev_scroll_x,
+        )
 
     def _render_repos_table(self) -> None:
         selected_id, prev_row, prev_scroll_y, prev_scroll_x = self._capture_selection("repos")
@@ -2434,6 +3098,41 @@ class WardenRemoteTUI(App[None]):
         items = self._build_unified_triage_items()
         shown: list[dict[str, Any]] = []
         for item in items:
+            if item.get("_kind") == "incident":
+                inc_kind = str(item.get("incident_kind") or "drift")
+                target = str(item.get("title") or item.get("rule_id") or "-")
+                fx = self._resolve_fix_for_triage_item(item)
+                if not self._matches_filter(
+                    item.get("status"),
+                    inc_kind,
+                    item.get("rule_id"),
+                    item.get("severity"),
+                    item.get("target_name"),
+                    item.get("repo_slug"),
+                    target,
+                    item.get("summary"),
+                ):
+                    continue
+                shown.append(item)
+                if fx:
+                    fix_cell = format_fix_progress(fx.get("validation_status"), has_fix=True, on_dark=self._dark_mode)
+                elif item.get("status") == "CONTAINED":
+                    fix_cell = _cell_text("■ Contained", 17, style=f"bold {self._pal.clay}")
+                elif item.get("linked_finding_id"):
+                    fix_cell = _cell_text("● Remediating", 17, style=self._pal.emerald)
+                else:
+                    fix_cell = _cell_text("F5 Remediate → PR", 17, style=self._pal.ochre)
+                tbl.add_row(
+                    format_incident_state(item.get("status"), on_dark=self._dark_mode),
+                    format_incident_kind(inc_kind),
+                    format_severity_chip(item.get("severity"), on_dark=self._dark_mode),
+                    _cell_text(item.get("target_name") or item.get("repo_slug") or "-", 22),
+                    _cell_text(target, 26),
+                    fix_cell,
+                    _cell_text(relative_time(item.get("last_seen_at") or item.get("updated_at")), 8),
+                )
+                continue
+
             target = " ".join(format_triage_target(item).split())
             stage_lbl = (
                 format_job_stage(str(item.get("job_type") or ""))
@@ -2607,6 +3306,7 @@ class WardenRemoteTUI(App[None]):
         )
         counts = {
             "repos": len(self._repos),
+            "infra": len(self._infra_targets),
             "advisories": len(self._advisories),
             "triage": triage_badge,
             "fixes": len(self._fixes),
@@ -2627,6 +3327,30 @@ class WardenRemoteTUI(App[None]):
             if role:
                 t.append(f" ({role})", style=INV_MUTED)
             t.append("  ", style=INV_MUTED)
+
+        # Always-visible Live Shield pill
+        sh = self._shield_summary or (
+            self._session.get("shield") if isinstance(self._session, dict) and isinstance(self._session.get("shield"), dict) else {}
+        )
+        sh_st = str(sh.get("status") or "").upper()
+        if sh_st == "CONTAINED":
+            t.append("■ ", style=f"bold {CLAY}")
+            t.append("CONTAINED", style=f"bold {CLAY}")
+            t.append("  ", style=INV_MUTED)
+        elif sh_st == "BREACH":
+            t.append("■ ", style=f"bold {CLAY}")
+            t.append("BREACH", style=f"bold {CLAY}")
+            t.append("  ", style=INV_MUTED)
+        elif sh_st == "DRIFT":
+            n_drift = int(sh.get("drift_targets") or sh.get("active_incidents") or 1)
+            t.append("▲ ", style=f"bold {OCHRE_DARK}")
+            t.append(f"{n_drift} drift", style=f"bold {OCHRE_DARK}")
+            t.append("  ", style=INV_MUTED)
+        elif sh_st == "OK":
+            t.append("● ", style=EMERALD_DARK)
+            t.append("Shield OK", style=INV_TEXT)
+            t.append("  ", style=INV_MUTED)
+
         killed = bool(self._session.get("rollout_kill_switch_effective")) if isinstance(self._session, dict) else False
         session_rollout_connected = (
             self._session.get("rollout_app_connected") if isinstance(self._session, dict) else None
@@ -2659,7 +3383,26 @@ class WardenRemoteTUI(App[None]):
         pal = self._pal
         t = Text()
         tab = self._active_tab
-        if tab == "advisories":
+        if tab == "infra":
+            sh = self._shield_summary or {}
+            tot = len(self._infra_targets)
+            hlth = sum(1 for x in self._infra_targets if str(x.get("status") or "").upper() == "HEALTHY")
+            drft = sum(1 for x in self._infra_targets if str(x.get("status") or "").upper() == "DRIFT")
+            brch = sum(1 for x in self._infra_targets if str(x.get("status") or "").upper() in {"BREACH", "CONTAINED"})
+            t.append(f"{tot} infra targets", style=f"bold {pal.ink}")
+            t.append("  ·  ", style=pal.ink_faint)
+            t.append("● ", style=pal.emerald if hlth else pal.ink_muted)
+            t.append(f"{hlth} healthy", style=pal.emerald if hlth else pal.ink_muted)
+            if drft:
+                t.append("  ", style=pal.ink_faint)
+                t.append(f"▲ {drft} drift", style=f"bold {pal.ochre}")
+            if brch:
+                t.append("  ", style=pal.ink_faint)
+                t.append(f"■ {brch} breach/contained", style=f"bold {pal.clay}")
+            if sh.get("sandbox_paused"):
+                t.append("  ·  ", style=pal.ink_faint)
+                t.append("■ SANDBOX PAUSED (K to resume)", style=f"bold {pal.clay}")
+        elif tab == "advisories":
             c = self._advisories_counts
             total = c.get("total", len(self._advisories))
             matched = c.get("matched", sum(1 for a in self._advisories if a.get("matched_count")))
@@ -2774,7 +3517,9 @@ class WardenRemoteTUI(App[None]):
             ws_name = str(tenant.get("name") or tenant.get("slug"))
             ws_slug = str(tenant.get("slug") or "")
             ws_sub = f"workspace: {ws_name} ({ws_slug})" if ws_slug and ws_slug != ws_name else f"workspace: {ws_name}"
-        triage_sub = "medium+ · KEV & Malware prioritized"
+        triage_sub = "live incidents + medium+ code · g source filter"
+        if self._triage_source_filter:
+            triage_sub = f"source: {self._triage_source_filter} (g cycle) · {triage_sub}"
         if self._audits_severity_filter:
             triage_sub = f"severity: {self._audits_severity_filter} (v cycle)"
         has_more_pages = self._has_triage_pagination()
@@ -2791,8 +3536,9 @@ class WardenRemoteTUI(App[None]):
             triage_sub = f"{triage_sub} · page {page_no}/{total_pages} ([ / ])"
         titles = {
             "repos": ("■ Connected repositories", ws_sub),
+            "infra": ("■ Live infrastructure & runtime shield", "K8s posture · air-gap canary · UpCloud · Tetragon eBPF"),
             "advisories": ("■ Global threat advisories", "all severities · GHSA, Malware, OSV + CISA KEV"),
-            "triage": ("■ Triage & repo findings", triage_sub),
+            "triage": ("■ Unified triage (runtime + drift + code)", triage_sub),
             "fixes": ("■ Verified security fixes", "sandbox validated"),
             "prs": ("■ Auto-PR pull requests", "Auto-PR GitHub App"),
         }
@@ -2814,6 +3560,12 @@ class WardenRemoteTUI(App[None]):
         self.query_one("#table-footer-right", Static).update(self._build_table_footer_right(tab, rows))
 
     def _build_table_footer_right(self, tab: str, rows: list[dict[str, Any]]) -> str:
+        if tab == "infra":
+            kinds: dict[str, int] = {}
+            for r in rows:
+                k = format_infra_kind(r.get("target_kind"))
+                kinds[k] = kinds.get(k, 0) + 1
+            return "  ·  ".join(f"{k} {v}" for k, v in kinds.items()) or "press b to bootstrap or c to connect infra"
         if tab == "advisories":
             srcs: dict[str, int] = {}
             for r in rows:
@@ -2823,11 +3575,12 @@ class WardenRemoteTUI(App[None]):
         if tab == "triage":
             stages: dict[str, int] = {}
             for r in rows:
-                lbl = (
-                    format_job_stage(str(r.get("job_type") or ""))
-                    if r.get("job_type")
-                    else format_track_label(str(r.get("source_track") or ""))
-                )
+                if r.get("_kind") == "incident":
+                    lbl = "Incidents"
+                elif r.get("job_type"):
+                    lbl = format_job_stage(str(r.get("job_type") or ""))
+                else:
+                    lbl = format_track_label(str(r.get("source_track") or ""))
                 stages[lbl] = stages.get(lbl, 0) + 1
             return "  ·  ".join(f"{k} {v}" for k, v in stages.items()) or "triage queue idle"
         if tab == "repos":
@@ -2863,6 +3616,7 @@ class WardenRemoteTUI(App[None]):
         if not rec:
             empty_titles = {
                 "repos": ("■ Repository", "■ Sandbox baseline"),
+                "infra": ("■ Infrastructure target", "■ Live posture & probe evidence"),
                 "advisories": ("■ Advisory", "■ Stack impact & advisory details"),
                 "triage": ("■ Triage entry", "■ Stage-1 decision & verified fix"),
                 "fixes": ("■ Fix summary", "■ Verified patch diff"),
@@ -2873,10 +3627,12 @@ class WardenRemoteTUI(App[None]):
             left_card.border_subtitle = ""
             right_card.border_title = rt
             right_card.border_subtitle = ""
-            if tab == "advisories":
+            if tab == "infra":
+                empty_msg = "No live infrastructure targets connected yet. Press b to bootstrap Shield or c to connect your own K8s/UpCloud/eBPF infra."
+            elif tab == "advisories":
                 empty_msg = "Awaiting global GHSA / OSV threat advisories. Press r to refresh."
             elif tab == "triage":
-                empty_msg = "No triage jobs or open findings yet. Press F2 to scan a repo or 2 to view global Advisories."
+                empty_msg = "No active runtime incidents, triage jobs, or open findings yet. Press F2 to scan a repo or 2 to inspect Infra Shield."
             elif tab == "repos":
                 empty_msg = "No repositories connected yet. Press c or + to connect GitHub repositories."
             else:
@@ -2885,16 +3641,128 @@ class WardenRemoteTUI(App[None]):
             right_body.update(Text("No item selected.", style=self._pal.ink_muted))
             return
 
-        if tab == "advisories":
+        if tab == "infra":
+            self._render_infra_details(rec, left_card, right_card, left_body, right_body)
+        elif tab == "advisories":
             self._render_advisory_details(rec, left_card, right_card, left_body, right_body)
         elif tab == "triage":
-            self._render_triage_details(rec, left_card, right_card, left_body, right_body)
+            if rec.get("_kind") == "incident":
+                self._render_incident_details(rec, left_card, right_card, left_body, right_body)
+            else:
+                self._render_triage_details(rec, left_card, right_card, left_body, right_body)
         elif tab == "repos":
             self._render_repo_details(rec, left_card, right_card, left_body, right_body)
         elif tab == "fixes":
             self._render_fix_details(rec, left_card, right_card, left_body, right_body)
         else:
             self._render_pr_details(rec, left_card, right_card, left_body, right_body)
+
+    def _render_infra_details(
+        self,
+        t: dict[str, Any],
+        left_card: VerticalScroll,
+        right_card: VerticalScroll,
+        left_body: Static,
+        right_body: Static,
+    ) -> None:
+        pal = self._pal
+        dark = self._dark_mode
+        left_card.border_title = "■ Infrastructure target"
+        left_card.border_subtitle = str(t.get("target_key") or t.get("name") or "-")
+        lt = Text()
+        _kv_line(lt, "Status", format_shield_status(t.get("status"), on_dark=dark), pal=pal)
+        _kv_line(lt, "Kind", format_infra_kind(t.get("target_kind")), pal=pal, value_style=f"bold {pal.ink}")
+        _kv_line(lt, "Policy", str(t.get("containment_mode") or "observe"), pal=pal)
+        _kv_line(lt, "Enabled", "Yes" if t.get("enabled", True) else "Paused", pal=pal)
+        _kv_line(lt, "Linked Repo", str(t.get("repo_slug") or "-"), pal=pal)
+        if t.get("manifest_path"):
+            _kv_line(lt, "Manifest", str(t["manifest_path"]), pal=pal)
+        if t.get("has_sensor_token"):
+            _kv_line(lt, "Sensor Auth", "● X-Warden-Sensor-Token configured", pal=pal, value_style=pal.emerald)
+        elif t.get("has_credentials"):
+            _kv_line(lt, "Credentials", "● AES-256-GCM encrypted (tenant AAD)", pal=pal, value_style=pal.emerald)
+        _kv_line(lt, "Last Checked", relative_time(t.get("last_checked_at")), pal=pal)
+        lt.append("\n\nPress F2 to probe now, p to edit containment policy, or K to pause/resume sandbox.", style=pal.ink_muted)
+        left_body.update(lt)
+
+        right_card.border_title = "■ Live posture & probe evidence"
+        right_card.border_subtitle = str(t.get("status") or "PENDING")
+        rt = Text()
+        summary = str(t.get("last_summary") or "Awaiting first posture/canary probe or eBPF heartbeat.")
+        rt.append(f"{summary}\n", style=f"bold {pal.ink}")
+        details = t.get("last_details") if isinstance(t.get("last_details"), dict) else {}
+        active_findings = details.get("active_findings") if isinstance(details.get("active_findings"), list) else []
+        if active_findings:
+            rt.append(f"\n■ ACTIVE FINDINGS ({len(active_findings)})\n", style=f"bold {pal.clay}")
+            for f in active_findings[:4]:
+                rt.append(f"  • [{f.get('severity', 'HIGH')}] {f.get('title', '-')}\n", style=pal.ink)
+                if f.get("remediation_hint"):
+                    rt.append(f"    → {str(f['remediation_hint'])[:120]}\n", style=pal.ink_muted)
+        elif details:
+            compact = {k: v for k, v in details.items() if k != "active_findings"}
+            if compact:
+                rt.append("\nLive Telemetry / Evidence\n", style=f"bold {pal.ink}")
+                rt.append(json.dumps(compact, indent=2)[:700], style=pal.ink_muted)
+        right_body.update(rt)
+
+    def _render_incident_details(
+        self,
+        inc: dict[str, Any],
+        left_card: VerticalScroll,
+        right_card: VerticalScroll,
+        left_body: Static,
+        right_body: Static,
+    ) -> None:
+        pal = self._pal
+        dark = self._dark_mode
+        short_id = str(inc.get("id") or "")[:8]
+        left_card.border_title = "■ Live runtime / drift incident"
+        left_card.border_subtitle = f"{inc.get('rule_id') or 'incident'} · {short_id}"
+        lt = Text()
+        _kv_line(lt, "State", format_incident_state(inc.get("status"), on_dark=dark), pal=pal)
+        _kv_line(lt, "Kind", format_incident_kind(inc.get("incident_kind")), pal=pal)
+        _kv_line(lt, "Severity", format_severity_chip(inc.get("severity"), on_dark=dark), pal=pal)
+        _kv_line(lt, "Rule", str(inc.get("rule_id") or "-"), pal=pal, value_style=f"bold {pal.ink}")
+        if inc.get("target_name"):
+            _kv_line(lt, "Target", str(inc["target_name"]), pal=pal)
+        if inc.get("repo_slug"):
+            _kv_line(lt, "Repo", str(inc["repo_slug"]), pal=pal)
+        ev = inc.get("evidence") if isinstance(inc.get("evidence"), dict) else {}
+        if ev.get("manifest_path"):
+            _kv_line(lt, "Manifest", str(ev["manifest_path"]), pal=pal)
+        if inc.get("linked_fix_id"):
+            _kv_line(lt, "Linked Fix", f"fx_{str(inc['linked_fix_id'])[:8]} (see 5 Fixes)", pal=pal, value_style=pal.emerald)
+        _kv_line(lt, "Seen", f"first {relative_time(inc.get('first_seen_at'))} · last {relative_time(inc.get('last_seen_at'))}", pal=pal)
+        left_body.update(lt)
+
+        right_card.border_title = "■ Evidence & reversible containment"
+        right_card.border_subtitle = str(inc.get("status") or "ACTIVE")
+        rt = Text()
+        rt.append(f"{inc.get('title') or '-'}\n", style=f"bold {pal.ink}")
+        if inc.get("summary"):
+            rt.append(f"{str(inc['summary'])[:320]}\n", style=pal.ink_muted)
+        actions = inc.get("containment_actions") if isinstance(inc.get("containment_actions"), list) else []
+        if actions:
+            rt.append("\nContainment Receipts\n", style=f"bold {pal.clay}")
+            for a in actions[-3:]:
+                rt.append(
+                    f"  • [{a.get('status')}] {a.get('action')} ({'auto' if a.get('auto') else a.get('actor', 'op')}): {a.get('detail', '')}\n",
+                    style=pal.ink,
+                )
+        if ev:
+            if "expected" in ev or "actual" in ev:
+                rt.append("\nLive vs Expected\n", style=f"bold {pal.ink}")
+                rt.append(f"  Expected: {ev.get('expected')}\n", style=pal.emerald)
+                rt.append(f"  Actual:   {ev.get('actual')}\n", style=pal.clay)
+            elif ev.get("pod") or ev.get("binary") or ev.get("dest_ip"):
+                rt.append("\nRuntime Evidence\n", style=f"bold {pal.ink}")
+                rt.append(
+                    f"  pod={ev.get('namespace', '')}/{ev.get('pod', '')} bin={ev.get('binary', '')} "
+                    f"dest={ev.get('dest_ip', '')}:{ev.get('dest_port', '')}\n",
+                    style=pal.ink,
+                )
+        rt.append("\nF4 Contain · F5 Remediate → PR · F6 Release/Dismiss", style=pal.ink_muted)
+        right_body.update(rt)
 
     def _render_advisory_details(
         self,
@@ -2953,7 +3821,7 @@ class WardenRemoteTUI(App[None]):
                     rt.append(f"  ({ver}", style=pal.ink_muted)
                     rt.append(f" in {mf})" if mf else ")", style=pal.ink_muted)
                 rt.append("\n")
-            rt.append("Switch to Tab 3 (Triage) to watch Stage-1 triage & remediation.\n\n", style=pal.ink_muted)
+            rt.append("Switch to Tab 4 (Triage) to watch Stage-1 triage & remediation.\n\n", style=pal.ink_muted)
         else:
             rt.append("○ Not present in your indexed workspace dependencies.\n\n", style=pal.ink_muted)
         if adv.get("title"):
@@ -3283,6 +4151,9 @@ class WardenRemoteTUI(App[None]):
     def action_tab_repos(self) -> None:
         self.switch_tab("repos")
 
+    def action_tab_infra(self) -> None:
+        self.switch_tab("infra")
+
     def action_tab_advisories(self) -> None:
         self.switch_tab("advisories")
 
@@ -3294,6 +4165,20 @@ class WardenRemoteTUI(App[None]):
 
     def action_tab_prs(self) -> None:
         self.switch_tab("prs")
+
+    def action_cycle_triage_source(self) -> None:
+        if self._active_tab != "triage":
+            return
+        order: tuple[str | None, ...] = (None, "LIVE", "DRIFT", "CODE")
+        idx = order.index(self._triage_source_filter) if self._triage_source_filter in order else 0
+        self._triage_source_filter = order[(idx + 1) % len(order)]
+        self._render_triage_table()
+        self._update_nav_tabs()
+        self._sync_action_bar_for_tab()
+        self._render_summary_ribbon()
+        self._update_table_chrome()
+        self._render_detail_panes()
+        self._set_toast(f"● Triage source filter: {self._triage_source_filter or 'ALL (LIVE + DRIFT + CODE)'}")
 
     def action_cursor_down(self) -> None:
         if not isinstance(self.focused, Input):
@@ -3307,6 +4192,8 @@ class WardenRemoteTUI(App[None]):
     def _on_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
         expected_id = _TAB_TABLE_IDS[self._active_tab].lstrip("#")
         if event.data_table.id == expected_id:
+            if self._active_tab == "triage":
+                self._sync_action_bar_for_tab()
             self._update_table_chrome()
             self._render_detail_panes()
 
@@ -3403,6 +4290,7 @@ class WardenRemoteTUI(App[None]):
 
     def _rerender_all_tables(self) -> None:
         self._render_repos_table()
+        self._render_infra_table()
         self._render_advisories_table()
         self._render_triage_table()
         self._render_fixes_table()
@@ -3464,6 +4352,23 @@ class WardenRemoteTUI(App[None]):
         pal = self._pal
         dark = self._dark_mode
         body = Text()
+        if tab == "infra":
+            _kv_line(body, "Name", str(rec.get("name") or "-"), pal=pal, value_style=f"bold {pal.ink}")
+            _kv_line(body, "Key", str(rec.get("target_key") or "-"), pal=pal)
+            _kv_line(body, "Kind", format_infra_kind(rec.get("target_kind")), pal=pal)
+            _kv_line(body, "Status", format_shield_status(rec.get("status"), on_dark=dark), pal=pal)
+            _kv_line(body, "Policy", str(rec.get("containment_mode") or "observe"), pal=pal)
+            _kv_line(body, "Linked Repo", str(rec.get("repo_slug") or "-"), pal=pal)
+            if rec.get("manifest_path"):
+                _kv_line(body, "Manifest", str(rec["manifest_path"]), pal=pal)
+            if rec.get("last_summary"):
+                body.append("\n\nLast Probe Summary\n", style=f"bold {pal.ink}")
+                body.append(str(rec["last_summary"]), style=pal.ink)
+            if rec.get("last_details"):
+                body.append("\n\nLive Posture / Probe Details\n", style=f"bold {pal.ink}")
+                body.append(json.dumps(rec["last_details"], indent=2), style=pal.ink_muted)
+            return f"Infra · {rec.get('name') or '-'}", str(rec.get("id") or ""), body
+
         if tab == "advisories":
             ref = str(rec.get("advisory_ref") or rec.get("external_id") or "-")
             matched = rec.get("matched_repos") or []
@@ -3485,6 +4390,27 @@ class WardenRemoteTUI(App[None]):
                 body.append("\n\nAdvisory Summary\n", style=f"bold {pal.ink}")
                 body.append(str(rec["summary"]), style=pal.ink_muted)
             return f"Advisory · {ref}", str(rec.get("cve_id") or rec.get("ghsa_id") or ref), body
+
+        if tab == "triage" and rec.get("_kind") == "incident":
+            _kv_line(body, "State", format_incident_state(rec.get("status"), on_dark=dark), pal=pal)
+            _kv_line(body, "Kind", format_incident_kind(rec.get("incident_kind")), pal=pal)
+            _kv_line(body, "Severity", format_severity_chip(rec.get("severity"), on_dark=dark), pal=pal)
+            _kv_line(body, "Rule", str(rec.get("rule_id") or "-"), pal=pal, value_style=f"bold {pal.ink}")
+            _kv_line(body, "Title", str(rec.get("title") or "-"), pal=pal)
+            if rec.get("target_name"):
+                _kv_line(body, "Target", str(rec["target_name"]), pal=pal)
+            if rec.get("repo_slug"):
+                _kv_line(body, "Repository", str(rec["repo_slug"]), pal=pal)
+            if rec.get("summary"):
+                body.append("\n\nSummary\n", style=f"bold {pal.ink}")
+                body.append(str(rec["summary"]), style=pal.ink)
+            if rec.get("containment_actions"):
+                body.append("\n\nContainment Receipts\n", style=f"bold {pal.clay}")
+                body.append(json.dumps(rec["containment_actions"], indent=2), style=pal.ink_muted)
+            if rec.get("evidence"):
+                body.append("\n\nLive Evidence\n", style=f"bold {pal.ink}")
+                body.append(json.dumps(rec["evidence"], indent=2), style=pal.ink_muted)
+            return f"Incident · {rec.get('rule_id') or '-'}", str(rec.get("id") or ""), body
 
         if tab == "triage":
             stage = (
@@ -3546,12 +4472,31 @@ class WardenRemoteTUI(App[None]):
         return f"Detail · {tab.title()}", str(rec.get("id") or rec.get("pr_number") or ""), body
 
     def action_scan_selected(self) -> None:
+        if self._active_tab == "infra":
+            target = self._selected_record()
+            if not target or not target.get("id"):
+                self._set_toast("Select an infrastructure target to probe.", error=True)
+                return
+            tname = str(target.get("name") or target.get("target_key") or target["id"])
+            self._set_toast(f"Queuing live Shield probe for {tname}…")
+            self.run_worker(self._do_probe_infra(str(target["id"]), tname))
+            return
         repo_id, slug = self._resolve_selected_repo_id()
         if not repo_id:
             self._set_toast("Select a repository or repo-scoped row to scan.", error=True)
             return
         self._set_toast(f"Queuing scan for {slug}…")
         self.run_worker(self._do_scan(repo_id, slug))
+
+    async def _do_probe_infra(self, target_id: str, tname: str) -> None:
+        try:
+            res = await asyncio.to_thread(
+                self.api.request, "POST", f"/v1/infra/targets/{target_id}/probe"
+            )
+            self._set_toast(f"● Probe {res.get('status', 'queued')} for {tname}")
+            self.action_refresh()
+        except Exception as exc:
+            self._set_toast(f"✗ Probe failed for {tname}: {exc}", error=True)
 
     async def _do_scan(self, repo_id: str, slug: str) -> None:
         try:
@@ -3563,6 +4508,18 @@ class WardenRemoteTUI(App[None]):
             self._set_toast(f"✗ Scan failed: {exc}", error=True)
 
     def action_approve_selected(self) -> None:
+        rec = self._selected_record()
+        if self._active_tab == "triage" and rec and rec.get("_kind") == "incident" and rec.get("id"):
+            inc_id = str(rec["id"])
+
+            def _after_contain(choice: dict[str, str] | None) -> None:
+                if not choice:
+                    return
+                self._set_toast(f"Applying containment {choice['action']}…")
+                self.run_worker(self._do_contain_incident(inc_id, choice))
+
+            self.push_screen(ContainIncidentModal(rec), _after_contain)
+            return
         fx = self._resolve_selected_fix()
         if not fx or not fx.get("id"):
             self._set_toast("No verified fix associated with selected row.", error=True)
@@ -3570,13 +4527,46 @@ class WardenRemoteTUI(App[None]):
         self._set_toast(f"Approving fix {str(fx['id'])[:8]}…")
         self.run_worker(self._do_review(str(fx["id"]), "APPROVED"))
 
+    async def _do_contain_incident(self, incident_id: str, payload: dict[str, str]) -> None:
+        try:
+            res = await asyncio.to_thread(
+                self.api.request,
+                "POST",
+                f"/v1/incidents/{incident_id}/contain",
+                json_body=payload,
+            )
+            rc = res.get("receipt") or {}
+            self._set_toast(f"■ Contained incident: {rc.get('action', payload['action'])}")
+            self.action_refresh()
+        except Exception as exc:
+            self._set_toast(f"✗ Containment failed: {exc}", error=True)
+
     def action_reject_selected(self) -> None:
+        rec = self._selected_record()
+        if self._active_tab == "triage" and rec and rec.get("_kind") == "incident" and rec.get("id"):
+            inc_id = str(rec["id"])
+            self._set_toast(f"Releasing & resolving incident {inc_id[:8]}…")
+            self.run_worker(self._do_release_incident(inc_id))
+            return
         fx = self._resolve_selected_fix()
         if not fx or not fx.get("id"):
             self._set_toast("No verified fix associated with selected row.", error=True)
             return
         self._set_toast(f"Rejecting fix {str(fx['id'])[:8]}…")
         self.run_worker(self._do_review(str(fx["id"]), "REJECTED"))
+
+    async def _do_release_incident(self, incident_id: str) -> None:
+        try:
+            await asyncio.to_thread(
+                self.api.request,
+                "POST",
+                f"/v1/incidents/{incident_id}/release",
+                json_body={"dismiss": False},
+            )
+            self._set_toast(f"✓ Released & resolved incident {incident_id[:8]}")
+            self.action_refresh()
+        except Exception as exc:
+            self._set_toast(f"✗ Release failed: {exc}", error=True)
 
     async def _do_review(self, fix_id: str, status_val: str) -> None:
         try:
@@ -3592,6 +4582,12 @@ class WardenRemoteTUI(App[None]):
             self._set_toast(f"✗ Review failed: {exc}", error=True)
 
     def action_open_pr_selected(self) -> None:
+        rec = self._selected_record()
+        if self._active_tab == "triage" and rec and rec.get("_kind") == "incident" and rec.get("id"):
+            inc_id = str(rec["id"])
+            self._set_toast(f"Queuing Phase 4 hardening remediation for {inc_id[:8]}…")
+            self.run_worker(self._do_remediate_incident(inc_id))
+            return
         fx = self._resolve_selected_fix()
         if not fx or not fx.get("id"):
             self._set_toast("No verified fix associated with selected row.", error=True)
@@ -3605,6 +4601,18 @@ class WardenRemoteTUI(App[None]):
                 self.run_worker(self._do_open_pr(str(fx["id"]), dry_run=dry))
 
         self.push_screen(ConfirmPRModal(fx, slug), _handle_choice)
+
+    async def _do_remediate_incident(self, incident_id: str) -> None:
+        try:
+            res = await asyncio.to_thread(
+                self.api.request, "POST", f"/v1/incidents/{incident_id}/remediate"
+            )
+            self._set_toast(
+                f"● Queued hardening PR remediation on {res.get('repo_slug', '')} (job {str(res.get('job_id', ''))[:8]})"
+            )
+            self.action_refresh()
+        except Exception as exc:
+            self._set_toast(f"✗ Incident remediation failed: {exc}", error=True)
 
     async def _do_open_pr(self, fix_id: str, *, dry_run: bool) -> None:
         try:
@@ -3663,7 +4671,55 @@ class WardenRemoteTUI(App[None]):
 
         self.push_screen(RepoPolicyModal(repo, api=self.api), _handle_save)
 
+    def open_infra_policy_for_row(self, row_idx: int) -> None:
+        rows = self._shown_rows.get("infra") or []
+        if not (0 <= row_idx < len(rows)):
+            return
+        self._open_infra_policy_modal(rows[row_idx])
+
+    def _open_infra_policy_modal(self, target: dict[str, Any]) -> None:
+        if not target or not target.get("id"):
+            self._set_toast("Select an infrastructure target to configure policy.", error=True)
+            return
+        tid = str(target["id"])
+        tname = str(target.get("name") or target.get("target_key") or tid)
+
+        def _after_policy(payload: dict[str, Any] | None) -> None:
+            if not payload:
+                return
+            self._set_toast(f"Updating Shield policy for {tname}…")
+            self.run_worker(self._do_update_infra_policy(tid, tname, payload))
+
+        self.push_screen(InfraPolicyModal(target), _after_policy)
+
+    async def _do_update_infra_policy(
+        self, target_id: str, tname: str, payload: dict[str, Any]
+    ) -> None:
+        try:
+            res = await asyncio.to_thread(
+                self.api.request, "PATCH", f"/v1/infra/targets/{target_id}", json_body=payload
+            )
+            if res.get("sensor_token"):
+                tok_body = Text()
+                tok_body.append(
+                    "New one-time X-Warden-Sensor-Token (store in warden-ebpf-bridge-config):\n\n",
+                    style=self._pal.ink,
+                )
+                tok_body.append(str(res["sensor_token"]), style=f"bold {self._pal.emerald}")
+                self.push_screen(DetailModal("Sensor Token Rotated", tname, tok_body))
+            self._set_toast(f"✓ Updated Shield policy for {tname}")
+            self.action_refresh()
+        except Exception as exc:
+            self._set_toast(f"✗ Infra policy update failed: {exc}", error=True)
+
     def action_policy_selected(self) -> None:
+        if self._active_tab == "infra":
+            target = self._selected_record()
+            if not target or not target.get("id"):
+                self._set_toast("Select an infrastructure target to configure policy.", error=True)
+                return
+            self._open_infra_policy_modal(target)
+            return
         repo_id, _slug = self._resolve_selected_repo_id()
         repo = self._repos_by_id.get(repo_id) if repo_id else None
         if not repo and self._active_tab == "repos":
@@ -3690,7 +4746,74 @@ class WardenRemoteTUI(App[None]):
         except Exception as exc:
             self._set_toast(f"✗ Policy update failed: {exc}", error=True)
 
+    def action_bootstrap_infra(self) -> None:
+        if self._active_tab != "infra":
+            self.switch_tab("infra")
+        self._set_toast("Bootstrapping Live Shield infrastructure targets…")
+        self.run_worker(self._do_bootstrap_infra())
+
+    async def _do_bootstrap_infra(self) -> None:
+        try:
+            res = await asyncio.to_thread(
+                self.api.request,
+                "POST",
+                "/v1/infra/bootstrap",
+                json_body={"containment_mode": "auto_contain"},
+            )
+            created = res.get("created") or []
+            tokens = res.get("sensor_tokens") or {}
+            if tokens:
+                body = Text()
+                body.append("Minted one-time eBPF Sensor Token(s):\n\n", style=self._pal.ink)
+                for k, v in tokens.items():
+                    body.append(f"{k}:\n", style=f"bold {self._pal.ink}")
+                    body.append(f"{v}\n\n", style=f"bold {self._pal.emerald}")
+                self.push_screen(DetailModal("Live Shield Bootstrapped", "One-time eBPF token", body))
+            self._set_toast(f"● Live Shield bootstrapped ({len(created)} new target(s))")
+            self.action_refresh()
+        except Exception as exc:
+            self._set_toast(f"✗ Shield bootstrap failed: {exc}", error=True)
+
+    def action_toggle_sandbox_pause(self) -> None:
+        paused = bool((self._shield_summary or {}).get("sandbox_paused"))
+        target_state = not paused
+        self._set_toast("Pausing sandbox execution…" if target_state else "Resuming sandbox execution…")
+        self.run_worker(self._do_toggle_sandbox_pause(target_state))
+
+    async def _do_toggle_sandbox_pause(self, paused: bool) -> None:
+        try:
+            await asyncio.to_thread(
+                self.api.request,
+                "POST",
+                "/v1/shield/sandbox-pause",
+                json_body={
+                    "paused": paused,
+                    "reason": "Paused via Warden TUI (Shift+K)" if paused else "",
+                },
+            )
+            self._set_toast(
+                "■ Sandbox execution PAUSED (fail-closed)" if paused else "● Sandbox execution RESUMED"
+            )
+            self.action_refresh()
+        except Exception as exc:
+            self._set_toast(f"✗ Sandbox toggle failed: {exc}", error=True)
+
     def action_connect_repos(self, *, auto_start: str | None = None) -> None:
+        if self._active_tab == "infra":
+            default_repo = str(self._repos[0]["id"]) if len(self._repos) == 1 and self._repos[0].get("id") else None
+
+            def _after_infra(choice: dict[str, Any] | None) -> None:
+                if not choice:
+                    return
+                if choice.get("_action") == "bootstrap":
+                    self.action_bootstrap_infra()
+                elif choice.get("_action") == "create" and isinstance(choice.get("payload"), dict):
+                    self._set_toast(f"Connecting {choice['payload'].get('name', 'target')}…")
+                    self.run_worker(self._do_create_infra_target(choice["payload"]))
+
+            self.push_screen(ConnectInfraModal(default_repo_id=default_repo), _after_infra)
+            return
+
         tenant = self._session.get("tenant") if isinstance(self._session, dict) else None
         ws_label = (
             str(tenant.get("name") or tenant.get("slug"))
@@ -3716,7 +4839,40 @@ class WardenRemoteTUI(App[None]):
             _after_connect,
         )
 
+    async def _do_create_infra_target(self, payload: dict[str, Any]) -> None:
+        try:
+            res = await asyncio.to_thread(
+                self.api.request, "POST", "/v1/infra/targets", json_body=payload
+            )
+            t = res.get("target") or {}
+            if res.get("sensor_token"):
+                tok_body = Text()
+                tok_body.append("One-time X-Warden-Sensor-Token:\n\n", style=self._pal.ink)
+                tok_body.append(str(res["sensor_token"]), style=f"bold {self._pal.emerald}")
+                self.push_screen(DetailModal("eBPF Sensor Connected", str(t.get("name") or ""), tok_body))
+            self._set_toast(f"✓ Connected infra target {t.get('name', payload.get('name', ''))}")
+            self.action_refresh()
+        except Exception as exc:
+            self._set_toast(f"✗ Connect infra failed: {exc}", error=True)
+
     def action_remove_repo_selected(self) -> None:
+        if self._active_tab == "infra":
+            target = self._selected_record()
+            if not target or not target.get("id"):
+                self._set_toast("Select an infrastructure target to remove.", error=True)
+                return
+            tid = str(target["id"])
+            tname = str(target.get("name") or target.get("target_key") or tid)
+
+            def _after_remove_infra(confirmed: bool | None) -> None:
+                if not confirmed:
+                    return
+                self._set_toast(f"Removing {tname}…")
+                self.run_worker(self._do_remove_infra(tid, tname))
+
+            self.push_screen(RemoveInfraModal(target), _after_remove_infra)
+            return
+
         if self._active_tab != "repos":
             return
         repo = self._selected_record()
@@ -3737,6 +4893,14 @@ class WardenRemoteTUI(App[None]):
             self.run_worker(self._do_remove_repo(repo_id, slug))
 
         self.push_screen(RemoveRepoModal(repo, quota=self._repo_quota), _after_confirm)
+
+    async def _do_remove_infra(self, target_id: str, tname: str) -> None:
+        try:
+            await asyncio.to_thread(self.api.request, "DELETE", f"/v1/infra/targets/{target_id}")
+            self._set_toast(f"✓ Removed infra target {tname}")
+            self.action_refresh()
+        except Exception as exc:
+            self._set_toast(f"✗ Remove failed for {tname}: {exc}", error=True)
 
     async def _do_remove_repo(self, repo_id: str, slug: str) -> None:
         try:

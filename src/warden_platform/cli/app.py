@@ -22,9 +22,13 @@ from warden_platform.cli.ledger_theme import (
     format_advisory_source,
     format_fix_checklist,
     format_fix_progress,
+    format_incident_kind,
+    format_incident_state,
+    format_infra_kind,
     format_job_stage,
     format_review_status,
     format_severity_compact,
+    format_shield_status,
     format_stack_match,
     format_threat_flags,
     format_track_label,
@@ -38,10 +42,17 @@ from warden_platform.cli.ledger_theme import (
 
 app = typer.Typer(
     name="warden",
-    help="Frenetic Warden Cloud CLI — EU-sovereign autonomous Git repository security.",
+    help="Frenetic Warden Cloud CLI — EU-sovereign autonomous Git repository & live infrastructure security.",
     no_args_is_help=True,
 )
 repos_app = typer.Typer(help="Manage connected GitHub repositories.")
+infra_app = typer.Typer(
+    help="Manage Live Infrastructure Shield targets (K8s, UpCloud, GitHub App, Telemetry, Tetragon eBPF)."
+)
+incidents_app = typer.Typer(
+    help="Inspect, contain, release, and auto-remediate live runtime and infrastructure drift incidents.",
+    invoke_without_command=True,
+)
 advisories_app = typer.Typer(
     help="Stream live global threat advisories (GHSA/Malware/OSV + CISA KEV) and check stack matches.",
     invoke_without_command=True,
@@ -66,6 +77,8 @@ app.add_typer(auth_app, name="auth")
 app.add_typer(workspace_app, name="workspace")
 app.add_typer(members_app, name="members")
 app.add_typer(repos_app, name="repos")
+app.add_typer(infra_app, name="infra")
+app.add_typer(incidents_app, name="incidents")
 app.add_typer(advisories_app, name="advisories")
 app.add_typer(audits_app, name="audits")
 app.add_typer(triage_app, name="triage")
@@ -263,13 +276,32 @@ def cmd_whoami(
             auto_pr_state = f"[{OCHRE_DARK}]Connected (0 repos enabled)[/{OCHRE_DARK}]"
     else:
         auto_pr_state = f"[{EMERALD_DARK}]Kill switch OFF[/{EMERALD_DARK}]"
+    shield = data.get("shield") if isinstance(data.get("shield"), dict) else None
+    shield_line = ""
+    if shield:
+        sh_st = str(shield.get("status") or "UNCONFIGURED").upper()
+        tot = int(shield.get("total_targets") or 0)
+        hlth = int(shield.get("healthy_targets") or 0)
+        act_inc = int(shield.get("active_incidents") or 0) + int(shield.get("contained_incidents") or 0)
+        if sh_st == "OK":
+            sh_txt = f"[{EMERALD_DARK}]● OK[/{EMERALD_DARK}] ({hlth}/{tot} targets healthy)"
+        elif sh_st == "DRIFT":
+            sh_txt = f"[{OCHRE_DARK}]▲ DRIFT[/{OCHRE_DARK}] ({act_inc} incident(s), {hlth}/{tot} healthy)"
+        elif sh_st in {"BREACH", "CONTAINED"}:
+            sh_txt = f"[bold {CLAY}]■ {sh_st}[/bold {CLAY}] ({act_inc} incident(s))"
+        else:
+            sh_txt = f"[{INK_MUTED}]○ Not configured[/{INK_MUTED}] (`warden infra bootstrap`)"
+        if shield.get("sandbox_paused"):
+            sh_txt += f" · [bold {CLAY}]SANDBOX PAUSED[/bold {CLAY}]"
+        shield_line = f"\n[bold]Live Shield:[/bold] {sh_txt}"
     console.print(
         ledger_panel(
             f"[bold]User:[/bold] {user['display_name']} ({user.get('primary_email') or 'no email'})\n"
             f"[bold]Linked Sign-Ins:[/bold] {idents}\n"
             f"[bold]Workspace:[/bold] {tenant['name']} (`{tenant['slug']}`, {data['role']}){ws_suffix}\n"
             f"[bold]Repo Quota:[/bold] {repo_line}\n"
-            f"[bold]Auto-PR:[/bold] {auto_pr_state}\n"
+            f"[bold]Auto-PR:[/bold] {auto_pr_state}"
+            f"{shield_line}\n"
             f"[bold]Anonymized Corpus:[/bold] {'ON (default)' if tenant['contribute_anonymized_corpus'] else 'OPTED OUT (Enterprise)'}"
             f"{claim_line}",
             title="Frenetic Warden Session",
@@ -1397,6 +1429,495 @@ def cmd_admin_global_kill_switch(
     console.print(
         f"[bold red]GLOBAL Rollout Kill Switch:[/bold red] "
         f"{'ON (ALL PR WRITES BLOCKED)' if res['rollout_global_kill_switch'] else 'OFF'}"
+    )
+
+
+# ----------------------------------------------------------------------
+# Live Infrastructure Shield & Runtime Incidents (Phases 1–4)
+# ----------------------------------------------------------------------
+
+
+@infra_app.command("list")
+def cmd_infra_list(api_url: str | None = typer.Option(None, "--api-url")) -> None:
+    """List connected live infrastructure posture, canary, telemetry & eBPF sensor targets."""
+    client = _get_client(api_url)
+    try:
+        data = client.request("GET", "/v1/infra/targets")
+    except WardenAPIError as exc:
+        _fail(exc)
+
+    shield = data.get("shield") or {}
+    targets = data.get("targets") or []
+    caption = (
+        f"Shield: {shield.get('status', 'UNCONFIGURED')} · "
+        f"{shield.get('healthy_targets', 0)}/{shield.get('total_targets', len(targets))} healthy · "
+        f"sandbox_paused={'YES' if shield.get('sandbox_paused') else 'no'}"
+    )
+    table = ledger_table("Live Infrastructure Targets", caption=caption)
+    table.add_column("STATUS", no_wrap=True)
+    table.add_column("KIND", no_wrap=True)
+    table.add_column("KEY", style="bold")
+    table.add_column("POLICY", no_wrap=True)
+    table.add_column("LINKED REPO")
+    table.add_column("LAST SUMMARY", ratio=3)
+    table.add_column("CHECKED", no_wrap=True)
+    for t in targets:
+        pol = t.get("containment_mode") or "observe"
+        if not t.get("enabled", True):
+            pol = "paused"
+        table.add_row(
+            format_shield_status(t.get("status"), on_dark=True),
+            format_infra_kind(t.get("target_kind")),
+            str(t.get("target_key") or t.get("name") or "-"),
+            pol,
+            str(t.get("repo_slug") or "-"),
+            str(t.get("last_summary") or "Awaiting first probe")[:64],
+            relative_time(t.get("last_checked_at")),
+        )
+    console.print(table)
+
+
+@infra_app.command("bootstrap")
+def cmd_infra_bootstrap(
+    repo: str | None = typer.Option(None, "--repo", help="Optional `owner/name` repo slug to link for Git-vs-Live drift & PRs."),
+    endpoint_url: str | None = typer.Option(None, "--endpoint-url", help="Public HTTPS endpoint for LoadBalancer posture checks."),
+    mode: str = typer.Option("auto_contain", "--mode", help="observe | auto_contain"),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Register the default Live Shield target suite (K8s, Canary, UpCloud LB/PG, GitHub Apps, Telemetry, Tetragon eBPF)."""
+    client = _get_client(api_url)
+    body: dict[str, object] = {"containment_mode": mode.strip().lower()}
+    try:
+        if repo:
+            body["repo_id"] = client.resolve_repo_id(repo)
+        if endpoint_url:
+            body["endpoint_url"] = endpoint_url
+        res = client.request("POST", "/v1/infra/bootstrap", json_body=body)
+    except WardenAPIError as exc:
+        _fail(exc)
+
+    created = res.get("created") or []
+    queued = res.get("queued_probe_jobs") or []
+    console.print(
+        f"[{EMERALD_DARK}]● Bootstrapped {len(res.get('targets') or [])} Live Shield target(s)[/{EMERALD_DARK}] "
+        f"(new={len(created)}, queued_probes={len(queued)})."
+    )
+    tokens = res.get("sensor_tokens") or {}
+    for tkey, raw_tok in tokens.items():
+        console.print(
+            ledger_panel(
+                f"Target: [bold]{tkey}[/bold]\n"
+                f"One-time Sensor Token (`X-Warden-Sensor-Token`):\n"
+                f"[bold {EMERALD_DARK}]{raw_tok}[/bold {EMERALD_DARK}]\n\n"
+                "Store this in Kubernetes Secret `warden-security/warden-ebpf-bridge-config` as `WARDEN_SENSOR_TOKEN`.\n"
+                "It is stored hashed on the server and will not be displayed again.",
+                title="eBPF Sensor Token Minted",
+                subtitle=tkey,
+            )
+        )
+
+
+@infra_app.command("connect")
+def cmd_infra_connect(
+    name: str = typer.Option(..., "--name", help="Human-readable target name."),
+    kind: str = typer.Option(
+        ...,
+        "--kind",
+        help="k8s_cluster | k8s_canary | upcloud_lb | upcloud_pg | github_app | app_telemetry | ebpf_sensor",
+    ),
+    target_key: str | None = typer.Option(None, "--key", help="Optional stable key."),
+    repo: str | None = typer.Option(None, "--repo", help="Optional `owner/name` repo to link for Git drift & PRs."),
+    manifest_path: str = typer.Option("", "--manifest-path", help="Repo manifest path (e.g. infra/upcloud/k8s/platform.yaml)."),
+    mode: str = typer.Option("observe", "--mode", help="observe | auto_contain"),
+    api_server_url: str | None = typer.Option(None, "--api-server-url", help="External K8s API URL (HTTPS)."),
+    bearer_token: str | None = typer.Option(None, "--bearer-token", help="Read-only K8s ServiceAccount bearer token."),
+    endpoint_url: str | None = typer.Option(None, "--endpoint-url", help="External HTTPS LoadBalancer URL."),
+    lb_uuid: str | None = typer.Option(None, "--lb-uuid", help="UpCloud LoadBalancer UUID."),
+    db_uuid: str | None = typer.Option(None, "--db-uuid", help="UpCloud Managed PostgreSQL UUID."),
+    upcloud_token: str | None = typer.Option(None, "--upcloud-token", help="Read-only UpCloud REST API token."),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Connect a live infrastructure target (external customer K8s/UpCloud/eBPF or workspace telemetry)."""
+    client = _get_client(api_url)
+    cfg_map: dict[str, object] = {}
+    creds_map: dict[str, object] = {}
+    if api_server_url:
+        cfg_map["api_server_url"] = api_server_url
+    if endpoint_url:
+        cfg_map["endpoint_url"] = endpoint_url
+    if lb_uuid:
+        cfg_map["lb_uuid"] = lb_uuid
+    if db_uuid:
+        cfg_map["db_uuid"] = db_uuid
+    if bearer_token:
+        creds_map["bearer_token"] = bearer_token
+    if upcloud_token:
+        creds_map["upcloud_token"] = upcloud_token
+
+    body: dict[str, object] = {
+        "name": name,
+        "target_kind": kind.strip().lower(),
+        "containment_mode": mode.strip().lower(),
+        "manifest_path": manifest_path,
+        "config": cfg_map,
+        "credentials": creds_map,
+    }
+    if target_key:
+        body["target_key"] = target_key
+    try:
+        if repo:
+            body["repo_id"] = client.resolve_repo_id(repo)
+        res = client.request("POST", "/v1/infra/targets", json_body=body)
+    except WardenAPIError as exc:
+        _fail(exc)
+
+    t = res["target"]
+    console.print(
+        f"[{EMERALD_DARK}]✓ Connected {t['name']}[/{EMERALD_DARK}] "
+        f"({t['target_kind']}, key=`{t['target_key']}`, mode={t['containment_mode']})."
+    )
+    if res.get("sensor_token"):
+        console.print(
+            ledger_panel(
+                f"One-time Sensor Token (`X-Warden-Sensor-Token`):\n"
+                f"[bold {EMERALD_DARK}]{res['sensor_token']}[/bold {EMERALD_DARK}]",
+                title="eBPF Sensor Token Minted",
+                subtitle=t["target_key"],
+            )
+        )
+
+
+@infra_app.command("probe")
+def cmd_infra_probe(
+    target: str = typer.Argument(..., help="Target key, name, or UUID (or `all` to probe every enabled target)."),
+    sync: bool = typer.Option(False, "--sync", help="Execute synchronously in the API process instead of queuing on worker."),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Trigger an immediate posture or canary probe for one or all infrastructure targets."""
+    client = _get_client(api_url)
+    try:
+        if target.strip().lower() == "all":
+            data = client.request("GET", "/v1/infra/targets")
+            targets = [t for t in (data.get("targets") or []) if t.get("enabled", True)]
+            for t in targets:
+                res = client.request(
+                    "POST",
+                    f"/v1/infra/targets/{t['id']}/probe",
+                    params={"sync": "true"} if sync else None,
+                )
+                st = (res.get("target") or {}).get("status") if sync else res.get("status")
+                console.print(f"• [bold]{t['target_key']}[/bold]: {st}")
+            return
+        tid = client.resolve_infra_target_id(target)
+        res = client.request(
+            "POST",
+            f"/v1/infra/targets/{tid}/probe",
+            params={"sync": "true"} if sync else None,
+        )
+    except WardenAPIError as exc:
+        _fail(exc)
+
+    if sync:
+        t = res.get("target") or {}
+        console.print(
+            f"[bold]{t.get('name', target)}[/bold] -> {t.get('status')}: {t.get('last_summary', '')}"
+        )
+    else:
+        console.print(
+            f"[{EMERALD_DARK}]● Probe {res.get('status')}[/{EMERALD_DARK}] for {res.get('target_name', target)} "
+            f"(job {res.get('job_id') or 'existing'})."
+        )
+
+
+@infra_app.command("checks")
+def cmd_infra_checks(
+    target: str = typer.Argument(..., help="Target key, name, or UUID."),
+    limit: int = typer.Option(20, "--limit", min=1, max=100),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Show recent posture / canary / eBPF check receipts for an infrastructure target."""
+    client = _get_client(api_url)
+    try:
+        tid = client.resolve_infra_target_id(target)
+        data = client.request("GET", f"/v1/infra/targets/{tid}/checks", params={"limit": str(limit)})
+    except WardenAPIError as exc:
+        _fail(exc)
+
+    t = data.get("target") or {}
+    table = ledger_table(f"Probe Receipts · {t.get('name', target)}")
+    table.add_column("STATUS", no_wrap=True)
+    table.add_column("KIND", no_wrap=True)
+    table.add_column("DURATION", justify="right", no_wrap=True)
+    table.add_column("WHEN", no_wrap=True)
+    table.add_column("SUMMARY", ratio=3)
+    for c in data.get("checks") or []:
+        table.add_row(
+            format_shield_status(c.get("status"), on_dark=True),
+            str(c.get("check_kind") or "-"),
+            f"{c.get('duration_ms', 0)}ms",
+            relative_time(c.get("checked_at")),
+            str(c.get("summary") or "-"),
+        )
+    console.print(table)
+
+
+@infra_app.command("policy")
+def cmd_infra_policy(
+    target: str = typer.Argument(..., help="Target key, name, or UUID."),
+    mode: str | None = typer.Option(None, "--mode", help="observe | auto_contain"),
+    enabled: bool | None = typer.Option(None, "--enable/--disable"),
+    rotate_token: bool = typer.Option(False, "--rotate-token", help="Rotate one-time sensor token for an eBPF target."),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Update containment mode, enabled state, or rotate sensor token for an infrastructure target."""
+    client = _get_client(api_url)
+    body: dict[str, object] = {}
+    if mode is not None:
+        body["containment_mode"] = mode.strip().lower()
+    if enabled is not None:
+        body["enabled"] = enabled
+    if rotate_token:
+        body["rotate_sensor_token"] = True
+    if not body:
+        _fail(ValueError("Specify at least one of --mode, --enable/--disable, or --rotate-token."))
+    try:
+        tid = client.resolve_infra_target_id(target)
+        res = client.request("PATCH", f"/v1/infra/targets/{tid}", json_body=body)
+    except WardenAPIError as exc:
+        _fail(exc)
+
+    t = res["target"]
+    console.print(
+        f"[{EMERALD_DARK}]✓ Updated {t['target_key']}:[/{EMERALD_DARK}] "
+        f"mode={t['containment_mode']} enabled={t['enabled']}"
+    )
+    if res.get("sensor_token"):
+        console.print(
+            ledger_panel(
+                f"New Sensor Token (`X-Warden-Sensor-Token`):\n"
+                f"[bold {EMERALD_DARK}]{res['sensor_token']}[/bold {EMERALD_DARK}]",
+                title="eBPF Sensor Token Rotated",
+                subtitle=t["target_key"],
+            )
+        )
+
+
+@infra_app.command("remove")
+def cmd_infra_remove(
+    target: str = typer.Argument(..., help="Target key, name, or UUID."),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Remove an infrastructure target from Live Shield monitoring."""
+    client = _get_client(api_url)
+    try:
+        tid = client.resolve_infra_target_id(target)
+        res = client.request("DELETE", f"/v1/infra/targets/{tid}")
+    except WardenAPIError as exc:
+        _fail(exc)
+    console.print(f"[yellow]Removed infrastructure target {res['target_id']}.[/yellow]")
+
+
+@infra_app.command("sandbox-pause")
+def cmd_infra_sandbox_pause(
+    state: str = typer.Argument(..., help="on | off"),
+    reason: str = typer.Option("Manual operator pause", "--reason"),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Fail-closed pause or resume untrusted sandbox execution for this workspace."""
+    val = state.strip().lower()
+    if val not in {"on", "off"}:
+        _fail(ValueError("State must be `on` or `off`."))
+    client = _get_client(api_url)
+    try:
+        res = client.request(
+            "POST",
+            "/v1/shield/sandbox-pause",
+            json_body={"paused": val == "on", "reason": reason if val == "on" else ""},
+        )
+    except WardenAPIError as exc:
+        _fail(exc)
+    console.print(
+        f"[bold]Workspace sandbox execution:[/bold] "
+        f"{'PAUSED (fail-closed)' if res['sandbox_paused'] else 'ACTIVE'}"
+    )
+
+
+def _render_incidents(
+    *,
+    status_filter: str | None,
+    kind: str | None,
+    severity: str | None,
+    limit: int,
+    api_url: str | None,
+) -> None:
+    client = _get_client(api_url)
+    params: dict[str, str] = {"limit": str(limit)}
+    if status_filter:
+        params["status"] = status_filter.strip().upper()
+    if kind:
+        params["kind"] = kind.strip().lower()
+    if severity:
+        params["severity"] = severity.strip().upper()
+    try:
+        data = client.request("GET", "/v1/incidents", params=params)
+    except WardenAPIError as exc:
+        _fail(exc)
+
+    shield = data.get("shield") or {}
+    caption = (
+        f"Shield: {shield.get('status', 'UNCONFIGURED')} · "
+        f"active={shield.get('active_incidents', 0)} · contained={shield.get('contained_incidents', 0)}"
+    )
+    table = ledger_table("Runtime & Infrastructure Incidents", caption=caption)
+    table.add_column("ID", no_wrap=True)
+    table.add_column("STATE", no_wrap=True)
+    table.add_column("KIND", no_wrap=True)
+    table.add_column("SEV", no_wrap=True)
+    table.add_column("RULE")
+    table.add_column("TARGET / REPO")
+    table.add_column("TITLE", ratio=3)
+    table.add_column("SEEN", no_wrap=True)
+    for inc in data.get("incidents") or []:
+        table.add_row(
+            str(inc.get("id") or "")[:10],
+            format_incident_state(inc.get("status"), on_dark=True),
+            format_incident_kind(inc.get("incident_kind")),
+            format_severity_compact(inc.get("severity")),
+            str(inc.get("rule_id") or "-"),
+            str(inc.get("target_name") or inc.get("repo_slug") or "-"),
+            str(inc.get("title") or "-")[:60],
+            relative_time(inc.get("last_seen_at")),
+        )
+    console.print(table)
+
+
+@incidents_app.callback()
+def cmd_incidents_default(
+    ctx: typer.Context,
+    status_filter: str | None = typer.Option(None, "--status", help="ACTIVE | CONTAINED | RESOLVED | DISMISSED"),
+    kind: str | None = typer.Option(None, "--kind", help="drift | canary | app_anomaly | ebpf_runtime"),
+    severity: str | None = typer.Option(None, "--severity", help="CRITICAL | HIGH | MEDIUM | LOW"),
+    limit: int = typer.Option(50, "--limit", min=1, max=250),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """List live runtime security incidents, canary breaches, and infrastructure drift."""
+    if ctx.invoked_subcommand is None:
+        _render_incidents(
+            status_filter=status_filter, kind=kind, severity=severity, limit=limit, api_url=api_url
+        )
+
+
+@incidents_app.command("list")
+def cmd_incidents_list(
+    status_filter: str | None = typer.Option(None, "--status", help="ACTIVE | CONTAINED | RESOLVED | DISMISSED"),
+    kind: str | None = typer.Option(None, "--kind", help="drift | canary | app_anomaly | ebpf_runtime"),
+    severity: str | None = typer.Option(None, "--severity", help="CRITICAL | HIGH | MEDIUM | LOW"),
+    limit: int = typer.Option(50, "--limit", min=1, max=250),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """List live runtime security incidents, canary breaches, and infrastructure drift."""
+    _render_incidents(
+        status_filter=status_filter, kind=kind, severity=severity, limit=limit, api_url=api_url
+    )
+
+
+@incidents_app.command("show")
+def cmd_incidents_show(
+    incident_id: str = typer.Argument(..., help="Runtime incident UUID."),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Display full live evidence and containment receipts for a runtime incident."""
+    client = _get_client(api_url)
+    try:
+        data = client.request("GET", f"/v1/incidents/{incident_id}")
+    except WardenAPIError as exc:
+        _fail(exc)
+    inc = data["incident"]
+    actions = inc.get("containment_actions") or []
+    actions_str = (
+        "\n".join(
+            f"  • [{a.get('status')}] {a.get('action')} ({'auto' if a.get('auto') else a.get('actor', 'op')}): {a.get('detail', '')}"
+            for a in actions
+        )
+        or "  (none)"
+    )
+    console.print(
+        ledger_panel(
+            f"[bold]{inc['title']}[/bold]\n"
+            f"State: {inc['status']} | Kind: {inc['incident_kind']} | Severity: {inc['severity']} | Rule: {inc['rule_id']}\n"
+            f"Linked Fix: {inc.get('linked_fix_id') or '-'}\n\n"
+            f"{inc.get('summary') or ''}\n\n"
+            f"[bold]Containment Actions:[/bold]\n{actions_str}\n\n"
+            f"[bold]Evidence:[/bold]\n{json.dumps(inc.get('evidence') or {}, indent=2)[:1500]}",
+            title=f"Incident {inc['id'][:12]}",
+            subtitle=inc["id"],
+        )
+    )
+
+
+@incidents_app.command("contain")
+def cmd_incidents_contain(
+    incident_id: str = typer.Argument(..., help="Runtime incident UUID."),
+    action: str = typer.Option(
+        ...,
+        "--action",
+        help="pause_sandbox | enable_rollout_kill_switch | revoke_session | quarantine_alert_only",
+    ),
+    reason: str = typer.Option("Operator-initiated containment", "--reason"),
+    session_id: str | None = typer.Option(None, "--session-id"),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Apply a reversible containment action to an active runtime incident."""
+    client = _get_client(api_url)
+    body: dict[str, object] = {"action": action.strip(), "reason": reason}
+    if session_id:
+        body["session_id"] = session_id
+    try:
+        res = client.request("POST", f"/v1/incidents/{incident_id}/contain", json_body=body)
+    except WardenAPIError as exc:
+        _fail(exc)
+    receipt = res.get("receipt") or {}
+    console.print(
+        f"[bold {CLAY}]■ Contained incident {incident_id[:12]}[/bold {CLAY}]: "
+        f"{receipt.get('action')} ({receipt.get('status')}) — {receipt.get('detail', '')}"
+    )
+
+
+@incidents_app.command("release")
+def cmd_incidents_release(
+    incident_id: str = typer.Argument(..., help="Runtime incident UUID."),
+    dismiss: bool = typer.Option(False, "--dismiss", help="Mark as DISMISSED instead of RESOLVED."),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Reverse active containments and resolve/dismiss a runtime incident."""
+    client = _get_client(api_url)
+    try:
+        res = client.request(
+            "POST", f"/v1/incidents/{incident_id}/release", json_body={"dismiss": dismiss}
+        )
+    except WardenAPIError as exc:
+        _fail(exc)
+    inc = res["incident"]
+    console.print(
+        f"[{EMERALD_DARK}]✓ Incident {inc['id'][:12]} -> {inc['status']}[/{EMERALD_DARK}] (containments released)."
+    )
+
+
+@incidents_app.command("remediate")
+def cmd_incidents_remediate(
+    incident_id: str = typer.Argument(..., help="Runtime incident UUID."),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Phase 4 closed-loop: hand a live incident off to Stage-2 remediation -> verified hardening PR."""
+    client = _get_client(api_url)
+    try:
+        res = client.request("POST", f"/v1/incidents/{incident_id}/remediate")
+    except WardenAPIError as exc:
+        _fail(exc)
+    console.print(
+        f"[{EMERALD_DARK}]● Queued closed-loop hardening remediation[/{EMERALD_DARK}] "
+        f"on {res.get('repo_slug')} ({res.get('manifest_path') or 'auto-detected'}) — "
+        f"job {res.get('job_id')}."
     )
 
 

@@ -173,6 +173,8 @@ SEVERITY_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
 _JOB_STAGE_LABELS = {
     "CVE_TRIAGE": "CVE triage",
     "REMEDIATION": "Remediation",
+    "INCIDENT_REMEDIATION": "Incident fix",
+    "INFRA_PROBE": "Infra probe",
     "REPO_SNAPSHOT": "Snapshot",
     "TIER1_AUDIT": "Tier-1 audit",
     "CODE_AUDIT": "Code audit",
@@ -190,7 +192,70 @@ _TRACK_LABELS = {
     "tier1_sast": "SAST",
     "tier1_semgrep": "SAST",
     "code_audit": "Code audit",
+    "infra_drift": "Infra drift",
+    "runtime_incident": "Runtime",
 }
+
+_INFRA_KIND_LABELS = {
+    "k8s_cluster": "K8s",
+    "k8s_canary": "Canary",
+    "upcloud_lb": "UpCloud LB",
+    "upcloud_pg": "UpCloud PG",
+    "github_app": "GitHub App",
+    "app_telemetry": "Telemetry",
+    "ebpf_sensor": "eBPF",
+}
+
+
+def format_infra_kind(kind: str | None) -> str:
+    key = (kind or "").strip().lower()
+    return _INFRA_KIND_LABELS.get(key, key or "-")
+
+
+def format_shield_status(status: str | None, *, on_dark: bool = False) -> Text:
+    st = (status or "PENDING").strip().upper()
+    ok_color = EMERALD_DARK if on_dark else EMERALD
+    warn_color = OCHRE_DARK if on_dark else OCHRE
+    muted = INV_MUTED if on_dark else INK_MUTED
+    if st in {"HEALTHY", "OK"}:
+        return Text("● Healthy", style=f"bold {ok_color}")
+    if st == "DRIFT":
+        return Text("▲ Drift", style=f"bold {warn_color}")
+    if st == "BREACH":
+        return Text("■ Breach", style=f"bold {CLAY}")
+    if st == "CONTAINED":
+        return Text("■ Contained", style=f"bold {CLAY}")
+    if st == "ERROR":
+        return Text("✗ Error", style=f"bold {CLAY}")
+    return Text("○ Pending", style=muted)
+
+
+def format_incident_kind(kind: str | None) -> Text:
+    k = (kind or "").strip().lower()
+    if k == "ebpf_runtime":
+        return Text(" eBPF ", style=f"bold #FFFFFF on {CLAY}")
+    if k == "canary":
+        return Text(" CANARY ", style=f"bold #FFFFFF on {CLAY}")
+    if k == "app_anomaly":
+        return Text(" LIVE ", style=f"bold #FFFFFF on {CLAY}")
+    if k == "drift":
+        return Text(" DRIFT ", style=f"bold #FFFFFF on {OCHRE}")
+    return Text(" INCIDENT ", style=f"bold #FFFFFF on {OCHRE}")
+
+
+def format_incident_state(status: str | None, *, on_dark: bool = False) -> Text:
+    st = (status or "ACTIVE").strip().upper()
+    ok_color = EMERALD_DARK if on_dark else EMERALD
+    muted = INV_MUTED if on_dark else INK_MUTED
+    if st == "CONTAINED":
+        return Text("■ Contained", style=f"bold {CLAY}")
+    if st == "ACTIVE":
+        return Text("■ Active", style=f"bold {CLAY}")
+    if st == "RESOLVED":
+        return Text("✓ Resolved", style=ok_color)
+    if st == "DISMISSED":
+        return Text("— Dismissed", style=muted)
+    return Text(st, style=muted)
 
 
 def format_job_stage(job_type: str) -> str:
@@ -402,7 +467,7 @@ def classify_triage_pipeline(
     sev = str(item.get("severity") or "").strip().upper()
 
     if kind == "job":
-        if jt in {"CVE_TRIAGE", "REMEDIATION"}:
+        if jt in {"CVE_TRIAGE", "REMEDIATION", "INCIDENT_REMEDIATION"}:
             if st == "RUNNING":
                 return (
                     True,
@@ -425,7 +490,7 @@ def classify_triage_pipeline(
                 return (
                     True,
                     "✓ Fix ready",
-                    "Completed remediation pipeline: verified fix available in 4 Fixes.",
+                    "Completed remediation pipeline: verified fix available in 5 Fixes.",
                 )
             if vd == "AFFECTED":
                 return (
@@ -449,7 +514,7 @@ def classify_triage_pipeline(
         return (
             True,
             "✓ Fix ready",
-            "In remediation pipeline: verified fix available in 4 Fixes.",
+            "In remediation pipeline: verified fix available in 5 Fixes.",
         )
     if track == "tier1_gitleaks":
         return (

@@ -155,3 +155,16 @@ class WardenAPIClient:
             if r["id"] == repo_ref or r["github_slug"].lower() == repo_ref.lower():
                 return str(r["id"])
         raise WardenAPIError(404, f"Repository {repo_ref!r} not found in active workspace.")
+
+    def resolve_infra_target_id(self, target_ref: str) -> str:
+        """Accept an infra target UUID, target_key, or display name and resolve to its UUID."""
+        data = self.request("GET", "/v1/infra/targets")
+        ref_low = target_ref.strip().lower()
+        for t in data.get("targets") or []:
+            if (
+                str(t.get("id") or "") == target_ref
+                or str(t.get("target_key") or "").lower() == ref_low
+                or str(t.get("name") or "").lower() == ref_low
+            ):
+                return str(t["id"])
+        raise WardenAPIError(404, f"Infrastructure target {target_ref!r} not found in active workspace.")
