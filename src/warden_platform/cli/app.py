@@ -1847,12 +1847,16 @@ def _write_secure_manifest(out_path: Path, content: str) -> None:
 def cmd_infra_bootstrap(
     repo: str | None = typer.Option(None, "--repo", help="Optional `owner/name` repo slug to link for Git-vs-Live drift & PRs."),
     endpoint_url: str | None = typer.Option(None, "--endpoint-url", help="Optional public HTTPS endpoint for TLS/redirect posture checks."),
+    health_path: str = typer.Option("/healthz", "--health-path", help="Health check path for --endpoint-url (default /healthz)."),
     mode: str = typer.Option("auto_contain", "--mode", help="observe | auto_contain"),
     api_url: str | None = typer.Option(None, "--api-url"),
 ) -> None:
     """Enable workspace-level Live Shield protections (GitHub Apps least-privilege & App Telemetry)."""
     client = _get_client(api_url)
-    body: dict[str, object] = {"containment_mode": mode.strip().lower()}
+    body: dict[str, object] = {
+        "containment_mode": mode.strip().lower(),
+        "health_path": health_path.strip() or "/healthz",
+    }
     try:
         if repo:
             body["repo_id"] = client.resolve_repo_id(repo)
@@ -1870,7 +1874,7 @@ def cmd_infra_bootstrap(
     )
     console.print(
         "Next: connect Kubernetes clusters with [bold]warden infra connect-k8s <name> --yaml | kubectl apply -f -[/bold]\n"
-        "      or auto-discover UpCloud cloud resources with [bold]warden infra connect-upcloud[/bold]."
+        "      or auto-discover cloud resources with [bold]warden infra connect-upcloud / connect-aws / connect-gcp / connect-azure[/bold]."
     )
 
 
@@ -1886,6 +1890,7 @@ def cmd_infra_connect_k8s(
     expect_lb_forwarded_headers: bool = typer.Option(False, "--expect-lb-forwarded-headers", help="Require UpCloud LB set_forwarded_headers annotation."),
     min_replicas: int = typer.Option(1, "--min-replicas", min=0, max=100, help="Minimum replicas expected per watched Deployment."),
     no_ebpf: bool = typer.Option(False, "--no-ebpf", help="Install posture-only agent without the Tetragon eBPF DaemonSet."),
+    enforce: bool = typer.Option(False, "--enforce", help="Opt-in kernel Sigkill blocking for 169.254.169.254 metadata SSRF & air-gapped sandbox egress (default: audit)."),
     image_pull_secret: str = typer.Option("", "--image-pull-secret", help="Optional K8s imagePullSecret name in `warden-security`."),
     mode: str = typer.Option("observe", "--mode", help="observe | auto_contain"),
     stdout_yaml: bool = typer.Option(False, "--yaml", help="Print ONLY raw ready-to-apply YAML to stdout (pipe straight into `kubectl apply -f -`)."),
@@ -1898,6 +1903,7 @@ def cmd_infra_connect_k8s(
     cfg_map: dict[str, object] = {
         "connection_mode": "agent",
         "include_ebpf": not no_ebpf,
+        "enforcement_mode": "enforce" if enforce else "audit",
         "min_replicas": min_replicas,
         "expect_gvisor": expect_gvisor,
         "expect_lb_forwarded_headers": expect_lb_forwarded_headers,
@@ -1964,24 +1970,27 @@ def cmd_infra_connect_k8s(
 
 @infra_app.command("install-manifest")
 def cmd_infra_install_manifest(
-    target: str = typer.Argument(..., help="Target key, name, or UUID of a connected `k8s_cluster` target."),
+    target: str = typer.Argument(..., help="Target key, name, or UUID of a connected `k8s_cluster` or `pg_posture` target."),
     token: str | None = typer.Option(None, "--token", help="Embed an existing sensor token into the manifest."),
     rotate_token: bool = typer.Option(False, "--rotate-token", help="Mint a fresh sensor token and embed it directly into the manifest."),
     no_ebpf: bool | None = typer.Option(None, "--no-ebpf/--with-ebpf", help="Override whether to include the Tetragon eBPF DaemonSet."),
+    enforce: bool | None = typer.Option(None, "--enforce/--audit", help="Override Tetragon enforcement mode (opt-in Sigkill for metadata SSRF & air-gapped sandbox egress)."),
     image_pull_secret: str | None = typer.Option(None, "--image-pull-secret", help="Optional K8s imagePullSecret name."),
     out: Path | None = typer.Option(None, "--out", help="Write manifest to a chmod-600 file instead of stdout."),
     api_url: str | None = typer.Option(None, "--api-url"),
 ) -> None:
-    """Print or save the ready-to-apply Kubernetes Shield agent YAML (pipe straight to `kubectl apply -f -`)."""
+    """Print or save the ready-to-apply Kubernetes / PG Posture agent YAML (pipe straight to `kubectl apply -f -`)."""
     client = _get_client(api_url)
     try:
         tid = client.resolve_infra_target_id(target)
-        if rotate_token or token or no_ebpf is not None or image_pull_secret is not None:
+        if rotate_token or token or no_ebpf is not None or enforce is not None or image_pull_secret is not None:
             payload: dict[str, object] = {"rotate_token": rotate_token}
             if token:
                 payload["sensor_token"] = token
             if no_ebpf is not None:
                 payload["include_ebpf"] = not no_ebpf
+            if enforce is not None:
+                payload["enforcement_mode"] = "enforce" if enforce else "audit"
             if image_pull_secret is not None:
                 payload["image_pull_secret"] = image_pull_secret
             res = client.request(
@@ -1996,10 +2005,252 @@ def cmd_infra_install_manifest(
     if out is not None:
         _write_secure_manifest(out, manifest_yaml)
         console.print(
-            f"[{EMERALD_DARK}]✓ Wrote Kubernetes Shield manifest (chmod 600) to {out}[/{EMERALD_DARK}]"
+            f"[{EMERALD_DARK}]✓ Wrote Shield agent manifest (chmod 600) to {out}[/{EMERALD_DARK}]"
         )
         return
     sys.stdout.write(manifest_yaml)
+
+
+@infra_app.command("connect-pg-agent")
+def cmd_infra_connect_pg_agent(
+    name: str = typer.Argument(..., help="Display name for your PostgreSQL database (e.g. prod-pg-rls)."),
+    target_key: str | None = typer.Option(None, "--key", help="Optional stable target key."),
+    dsn_secret: str = typer.Option("warden-pg-posture-dsn", "--dsn-secret", help="Local K8s Secret name holding the read-only DB DSN (never leaves your VPC)."),
+    dsn_key: str = typer.Option("WARDEN_PG_DSN", "--dsn-key", help="Key name inside --dsn-secret."),
+    namespace: str = typer.Option("warden-security", "--namespace", help="Namespace to run the in-VPC agent in."),
+    rls_tables: str = typer.Option("", "--rls-tables", help="Comma-separated tenant tables to require Forced RLS on (blank = auto-discover `tenant_id` tables)."),
+    check_role: str = typer.Option("", "--check-role", help="Optional runtime app role name to verify non-superuser/NOBYPASSRLS."),
+    repo: str | None = typer.Option(None, "--repo", help="Optional `owner/name` repo to link."),
+    manifest_path: str = typer.Option("", "--manifest-path", help="Optional schema/migration path in your linked repo."),
+    image_pull_secret: str = typer.Option("", "--image-pull-secret", help="Optional K8s imagePullSecret."),
+    mode: str = typer.Option("observe", "--mode", help="observe | auto_contain"),
+    stdout_yaml: bool = typer.Option(False, "--yaml", help="Print ONLY raw YAML to stdout (`| kubectl apply -f -`)."),
+    out: Path | None = typer.Option(None, "--out", help="Write manifest to a chmod-600 file."),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Connect an in-VPC PostgreSQL catalog posture agent (checks RLS, roles, TLS — zero DB creds leave your VPC)."""
+    client = _get_client(api_url)
+    cfg_map: dict[str, object] = {
+        "connection_mode": "agent",
+        "namespace": namespace.strip() or "warden-security",
+        "pg_dsn_secret_name": dsn_secret.strip() or "warden-pg-posture-dsn",
+        "pg_dsn_secret_key": dsn_key.strip() or "WARDEN_PG_DSN",
+    }
+    if rls_tables.strip():
+        cfg_map["expected_rls_tables"] = [t.strip() for t in rls_tables.split(",") if t.strip()]
+    if check_role.strip():
+        cfg_map["check_role_name"] = check_role.strip()
+    if image_pull_secret.strip():
+        cfg_map["image_pull_secret"] = image_pull_secret.strip()
+    body: dict[str, object] = {
+        "name": name,
+        "target_kind": "pg_posture",
+        "containment_mode": mode.strip().lower(),
+        "manifest_path": manifest_path,
+        "config": cfg_map,
+        "credentials": {},
+    }
+    if target_key:
+        body["target_key"] = target_key
+    try:
+        if repo:
+            body["repo_id"] = client.resolve_repo_id(repo)
+        res = client.request("POST", "/v1/infra/targets", json_body=body)
+    except WardenAPIError as exc:
+        _fail(exc)
+
+    manifest_yaml = str(res.get("install_manifest_yaml") or "")
+    t = res["target"]
+    if out is not None and manifest_yaml:
+        _write_secure_manifest(out, manifest_yaml)
+    if stdout_yaml:
+        sys.stdout.write(manifest_yaml)
+        return
+    console.print(
+        f"[{EMERALD_DARK}]✓ Connected in-VPC PostgreSQL Posture Agent `{t['name']}`[/{EMERALD_DARK}] "
+        f"(key=`{t['target_key']}`, local secret=`{cfg_map['namespace']}/{cfg_map['pg_dsn_secret_name']}`)."
+    )
+    console.print(
+        ledger_panel(
+            f"Apply in-VPC Postgres posture agent:\n"
+            f"[bold {EMERALD_DARK}]warden infra install-manifest {t['target_key']} --rotate-token | kubectl apply -f -[/bold {EMERALD_DARK}]\n\n"
+            f"Ensure Secret `{cfg_map['namespace']}/{cfg_map['pg_dsn_secret_name']}` holds `{cfg_map['pg_dsn_secret_key']}` (stays strictly inside your VPC).",
+            title="In-VPC PostgreSQL Posture Agent Ready",
+            subtitle=t["target_key"],
+        )
+    )
+
+
+def _render_cloud_discovery_summary(provider_label: str, res: dict[str, object], register_k8s: bool) -> None:
+    lbs = list(res.get("discovered_load_balancers") or [])
+    dbs = list(res.get("discovered_databases") or [])
+    clusters = list(res.get("discovered_k8s_clusters") or [])
+    queued = list(res.get("queued_probe_jobs") or [])
+    warnings = list(res.get("warnings") or [])
+    console.print(
+        f"[{EMERALD_DARK}]✓ {provider_label} auto-discovery complete:[/{EMERALD_DARK}] "
+        f"{len(lbs)} Load Balancer(s), {len(dbs)} Managed DB(s), "
+        f"{len(clusters)} K8s cluster(s) (queued {len(queued)} immediate probe(s))."
+    )
+    table = ledger_table(f"Discovered {provider_label} Infrastructure")
+    table.add_column("TYPE", no_wrap=True)
+    table.add_column("NAME", style="bold")
+    table.add_column("REGION / ZONE", no_wrap=True)
+    table.add_column("ID")
+    table.add_column("STATE", no_wrap=True)
+    for lb in lbs:
+        table.add_row(f"{provider_label} LB", str(lb.get("name", "-")), str(lb.get("region") or lb.get("location") or lb.get("zone") or "-"), str(lb.get("id") or lb.get("uuid") or "-")[:48], str(lb.get("state") or lb.get("operational_state") or "-"))
+    for db in dbs:
+        table.add_row(f"{provider_label} DB", str(db.get("name", "-")), str(db.get("region") or db.get("location") or db.get("zone") or "-"), str(db.get("id") or db.get("uuid") or "-")[:48], str(db.get("state") or "-"))
+    for cl in clusters:
+        table.add_row(f"{provider_label} K8s", str(cl.get("name", "-")), str(cl.get("region") or cl.get("location") or cl.get("zone") or "-"), str(cl.get("id") or cl.get("uuid") or "-")[:48], str(cl.get("state") or "-"))
+    if lbs or dbs or clusters:
+        console.print(table)
+    if clusters and not register_k8s:
+        first_cl = str(clusters[0].get("name") or "my-cluster")
+        console.print(
+            f"\nAttach in-cluster K8s posture + eBPF in 1 command:\n"
+            f"  [bold {EMERALD_DARK}]warden infra connect-k8s {first_cl} --yaml | kubectl apply -f -[/bold {EMERALD_DARK}]"
+        )
+    elif isinstance(res.get("sensor_tokens"), dict) and res["sensor_tokens"]:
+        for tkey in res["sensor_tokens"]:
+            console.print(
+                f"Apply Shield agent for [bold]{tkey}[/bold]:\n"
+                f"  [bold {EMERALD_DARK}]warden infra install-manifest {tkey} --rotate-token | kubectl apply -f -[/bold {EMERALD_DARK}]"
+            )
+    for w in warnings:
+        console.print(f"[yellow]Note: {w}[/yellow]")
+
+
+@infra_app.command("connect-aws")
+def cmd_infra_connect_aws(
+    region: str = typer.Option("eu-north-1", "--region", help="AWS region to scan (e.g. eu-north-1, eu-central-1)."),
+    access_key_id: str | None = typer.Option(None, "--access-key-id", help="Read-only AWS Access Key ID (prompted if omitted)."),
+    secret_access_key: str | None = typer.Option(None, "--secret-access-key", help="Read-only AWS Secret Access Key (prompted securely if omitted)."),
+    session_token: str = typer.Option("", "--session-token", help="Optional AWS STS session token."),
+    repo: str | None = typer.Option(None, "--repo"),
+    manifest_path: str = typer.Option("", "--manifest-path"),
+    mode: str = typer.Option("observe", "--mode", help="observe | auto_contain"),
+    register_k8s: bool = typer.Option(False, "--register-k8s", help="Also register agent-mode targets for discovered EKS clusters."),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Auto-discover and connect AWS ELBv2 Load Balancers, RDS databases, and EKS clusters (read-only)."""
+    ak = (access_key_id or "").strip() or typer.prompt("Read-only AWS Access Key ID").strip()
+    sk = (secret_access_key or "").strip() or typer.prompt("Read-only AWS Secret Access Key", hide_input=True).strip()
+    client = _get_client(api_url)
+    body: dict[str, object] = {
+        "access_key_id": ak,
+        "secret_access_key": sk,
+        "session_token": session_token.strip(),
+        "region": region.strip(),
+        "manifest_path": manifest_path,
+        "containment_mode": mode.strip().lower(),
+        "register_k8s_clusters": register_k8s,
+    }
+    try:
+        if repo:
+            body["repo_id"] = client.resolve_repo_id(repo)
+        res = client.request("POST", "/v1/infra/discover/aws", json_body=body)
+    except WardenAPIError as exc:
+        _fail(exc)
+    _render_cloud_discovery_summary("AWS", res, register_k8s)
+
+
+@infra_app.command("connect-gcp")
+def cmd_infra_connect_gcp(
+    project_id: str = typer.Option(..., "--project-id", help="GCP Project ID."),
+    access_token: str | None = typer.Option(None, "--access-token", help="Optional read-only GCP OAuth2 access token."),
+    service_account_file: Path | None = typer.Option(None, "--service-account-file", help="Path to read-only GCP Service Account JSON key file."),
+    repo: str | None = typer.Option(None, "--repo"),
+    manifest_path: str = typer.Option("", "--manifest-path"),
+    mode: str = typer.Option("observe", "--mode", help="observe | auto_contain"),
+    register_k8s: bool = typer.Option(False, "--register-k8s", help="Also register agent-mode targets for discovered GKE clusters."),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Auto-discover and connect GCP Global Forwarding Rules, Cloud SQL, and GKE clusters (read-only)."""
+    sa_json = ""
+    tok = (access_token or "").strip()
+    if service_account_file is not None:
+        if not service_account_file.is_file():
+            _fail(ValueError(f"Service account file not found: {service_account_file}"))
+        sa_json = service_account_file.read_text(encoding="utf-8")
+    elif not tok:
+        tok = typer.prompt("Read-only GCP OAuth2 access token", hide_input=True).strip()
+    client = _get_client(api_url)
+    body: dict[str, object] = {
+        "project_id": project_id.strip(),
+        "access_token": tok,
+        "service_account_json": sa_json,
+        "manifest_path": manifest_path,
+        "containment_mode": mode.strip().lower(),
+        "register_k8s_clusters": register_k8s,
+    }
+    try:
+        if repo:
+            body["repo_id"] = client.resolve_repo_id(repo)
+        res = client.request("POST", "/v1/infra/discover/gcp", json_body=body)
+    except WardenAPIError as exc:
+        _fail(exc)
+    _render_cloud_discovery_summary("GCP", res, register_k8s)
+
+
+@infra_app.command("connect-azure")
+def cmd_infra_connect_azure(
+    subscription_id: str = typer.Option(..., "--subscription-id", help="Azure Subscription ID."),
+    tenant_id: str = typer.Option("", "--tenant-id", help="Azure Entra Tenant ID (for Service Principal auth)."),
+    client_id: str = typer.Option("", "--client-id", help="Azure App / Service Principal Client ID."),
+    client_secret: str | None = typer.Option(None, "--client-secret", help="Azure Service Principal Client Secret (prompted securely if omitted)."),
+    access_token: str | None = typer.Option(None, "--access-token", help="Or supply a read-only Azure ARM Bearer access token directly."),
+    repo: str | None = typer.Option(None, "--repo"),
+    manifest_path: str = typer.Option("", "--manifest-path"),
+    mode: str = typer.Option("observe", "--mode", help="observe | auto_contain"),
+    register_k8s: bool = typer.Option(False, "--register-k8s", help="Also register agent-mode targets for discovered AKS clusters."),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Auto-discover and connect Azure Application Gateways, PostgreSQL Flexible Servers, and AKS clusters (read-only)."""
+    tok = (access_token or "").strip()
+    secret = (client_secret or "").strip()
+    if not tok and not secret:
+        if tenant_id and client_id:
+            secret = typer.prompt("Read-only Azure Client Secret", hide_input=True).strip()
+        else:
+            tok = typer.prompt("Read-only Azure ARM access token", hide_input=True).strip()
+    client = _get_client(api_url)
+    body: dict[str, object] = {
+        "subscription_id": subscription_id.strip(),
+        "tenant_id": tenant_id.strip(),
+        "client_id": client_id.strip(),
+        "client_secret": secret,
+        "access_token": tok,
+        "manifest_path": manifest_path,
+        "containment_mode": mode.strip().lower(),
+        "register_k8s_clusters": register_k8s,
+    }
+    try:
+        if repo:
+            body["repo_id"] = client.resolve_repo_id(repo)
+        res = client.request("POST", "/v1/infra/discover/azure", json_body=body)
+    except WardenAPIError as exc:
+        _fail(exc)
+    _render_cloud_discovery_summary("Azure", res, register_k8s)
+
+
+@infra_app.command("app-sdk")
+def cmd_infra_app_sdk(
+    target: str = typer.Argument(..., help="Target key, name, or UUID (e.g. warden-app-telemetry, k8s_cluster, or ebpf_sensor)."),
+    framework: str = typer.Option("fastapi", "--framework", help="fastapi | express | go | webhook"),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Print a drop-in customer application telemetry middleware / webhook snippet for `/v1/infra/events`."""
+    client = _get_client(api_url)
+    try:
+        tid = client.resolve_infra_target_id(target)
+        res = client.request(
+            "GET", f"/v1/infra/targets/{tid}/sdk-snippet", params={"framework": framework.strip().lower()}
+        )
+    except WardenAPIError as exc:
+        _fail(exc)
+    sys.stdout.write(str(res.get("snippet") or ""))
 
 
 @infra_app.command("connect-upcloud")
@@ -2096,6 +2347,7 @@ def cmd_infra_connect(
     ca_cert: Path | None = typer.Option(None, "--ca-cert", help="Optional PEM CA certificate file for pull-mode K8s API verification."),
     namespaces: str = typer.Option("", "--namespaces", help="Optional comma-separated K8s namespaces to watch."),
     endpoint_url: str | None = typer.Option(None, "--endpoint-url", help="External HTTPS LoadBalancer URL."),
+    health_path: str = typer.Option("/healthz", "--health-path", help="Health path for --endpoint-url (default /healthz)."),
     lb_uuid: str | None = typer.Option(None, "--lb-uuid", help="UpCloud LoadBalancer UUID."),
     db_uuid: str | None = typer.Option(None, "--db-uuid", help="UpCloud Managed PostgreSQL UUID."),
     upcloud_token: str | None = typer.Option(None, "--upcloud-token", help="Read-only UpCloud REST API token."),
@@ -2111,6 +2363,8 @@ def cmd_infra_connect(
         cfg_map["watch_namespaces"] = [n.strip() for n in namespaces.split(",") if n.strip()]
     if endpoint_url:
         cfg_map["endpoint_url"] = endpoint_url
+        if health_path.strip():
+            cfg_map["health_path"] = health_path.strip()
     if lb_uuid:
         cfg_map["lb_uuid"] = lb_uuid
     if db_uuid:
