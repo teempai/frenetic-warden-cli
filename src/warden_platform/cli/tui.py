@@ -1384,7 +1384,13 @@ class ConnectRepoModal(ModalScreen[bool]):
 
 
 class ConnectInfraModal(ModalScreen[dict[str, Any] | None]):
-    """Connect a live infrastructure target or bootstrap the default Shield suite (`c` / `+` on 2 Infra)."""
+    """Easy multi-tenant infrastructure onboarding (`c` / `+` on 2 Infra).
+
+    Three streamlined flows usable identically by every workspace:
+      1. Kubernetes Cluster (1-command outbound agent: posture + optional Tetragon eBPF)
+      2. UpCloud Account (1 read-only token auto-discovers all LBs, Managed PG DBs & UKS clusters)
+      3. Single Target (HTTPS endpoint / UpCloud LB / UpCloud PG / standalone eBPF / Telemetry / GitHub App)
+    """
 
     BINDINGS = [Binding("escape", "cancel", "Cancel", priority=True)]
 
@@ -1394,9 +1400,9 @@ class ConnectInfraModal(ModalScreen[dict[str, Any] | None]):
         background: rgba(10, 13, 12, 0.62);
     }
     #infra-connect-dialog {
-        width: 80;
+        width: 84;
         height: auto;
-        max-height: 90%;
+        max-height: 92%;
         overflow-y: auto;
         background: $ledger-surface;
         color: $ledger-ink;
@@ -1430,6 +1436,10 @@ class ConnectInfraModal(ModalScreen[dict[str, Any] | None]):
         color: $ledger-ink-muted;
         text-style: bold;
     }
+    .infra-help-note {
+        margin-top: 1;
+        color: $ledger-ink-muted;
+    }
     #infra-connect-status {
         margin-top: 1;
         height: auto;
@@ -1458,8 +1468,13 @@ class ConnectInfraModal(ModalScreen[dict[str, Any] | None]):
     }
     """
 
-    _KINDS: tuple[tuple[str, str], ...] = (
-        ("k8s_cluster", "K8s Cluster"),
+    _FLOWS: tuple[tuple[str, str], ...] = (
+        ("k8s_agent", "K8s Cluster (Agent)"),
+        ("upcloud_auto", "UpCloud Cloud (Auto)"),
+        ("single", "HTTPS / Single Target"),
+    )
+
+    _SINGLE_KINDS: tuple[tuple[str, str], ...] = (
         ("upcloud_lb", "UpCloud LB"),
         ("upcloud_pg", "UpCloud PG"),
         ("ebpf_sensor", "eBPF Sensor"),
@@ -1469,48 +1484,102 @@ class ConnectInfraModal(ModalScreen[dict[str, Any] | None]):
 
     def __init__(self, *, default_repo_id: str | None = None) -> None:
         super().__init__()
-        self._kind: str = "k8s_cluster"
+        self._flow: str = "k8s_agent"
+        self._kind: str = "upcloud_lb"
         self._mode: str = "observe"
+        self._include_ebpf: bool = True
         self._default_repo_id = default_repo_id
 
     def compose(self) -> ComposeResult:
         card = Vertical(id="infra-connect-dialog")
-        card.border_title = "■ Connect Live Infrastructure Target"
-        card.border_subtitle = "Multi-tenant · Encrypted credentials"
+        card.border_title = "■ Connect Live Infrastructure"
+        card.border_subtitle = "1-command K8s agent · 1-token UpCloud auto-discovery"
         with card:
-            yield Static("Target type", classes="infra-field-label")
+            yield Static("Setup method", classes="infra-field-label")
             with Horizontal(classes="infra-kind-row"):
-                for k, lbl in self._KINDS[:3]:
-                    yield Button(lbl, id=f"btn-kind-{k}", classes="infra-kind-btn")
-            with Horizontal(classes="infra-kind-row"):
-                for k, lbl in self._KINDS[3:]:
-                    yield Button(lbl, id=f"btn-kind-{k}", classes="infra-kind-btn")
-            yield Static("Target display name", classes="infra-field-label")
-            yield Input(placeholder="e.g. prod-eks-eu-central or prod-tetragon", id="inp-infra-name")
-            yield Static("Endpoint / API URL or UpCloud UUID (if remote)", classes="infra-field-label")
-            yield Input(placeholder="https://k8s.example.com:6443 or https://api.example.com or UUID", id="inp-infra-endpoint")
-            yield Static("Read-only Bearer / UpCloud API token (optional, AES-256-GCM encrypted)", classes="infra-field-label")
-            yield Input(placeholder="Leave blank for eBPF sensor (mints token) or public HTTPS probe", password=True, id="inp-infra-token")
-            yield Static("Manifest path in linked repo (for Git-vs-Live drift & PRs)", classes="infra-field-label")
-            yield Input(placeholder="infra/upcloud/k8s/platform.yaml", id="inp-infra-manifest")
+                for fid, lbl in self._FLOWS:
+                    yield Button(lbl, id=f"btn-flow-{fid}", classes="infra-kind-btn")
+
+            # Flow 1: 1-Command Outbound K8s Agent
+            with Vertical(id="pane-flow-k8s_agent"):
+                yield Static(
+                    "Deploys a read-only outbound agent (zero inbound ports, zero Secrets RBAC). "
+                    "Works on UKS, EKS, GKE, AKS, and bare-metal.",
+                    classes="infra-help-note",
+                )
+                yield Static("Cluster name", classes="infra-field-label")
+                yield Input(placeholder="e.g. prod-uks or eks-eu-central", id="inp-k8s-name")
+                yield Static("Namespaces to watch (blank = auto-discover all app namespaces)", classes="infra-field-label")
+                yield Input(placeholder="e.g. production,payments (or leave blank)", id="inp-k8s-ns")
+                yield Static("Repo manifest path (optional, for Git-vs-Live drift & Auto-PRs)", classes="infra-field-label")
+                yield Input(placeholder="e.g. infra/upcloud/k8s/platform.yaml", id="inp-k8s-manifest")
+                yield Static("Runtime eBPF sensor (Cilium Tetragon)", classes="infra-field-label")
+                with Horizontal(classes="infra-kind-row"):
+                    yield Button("Posture + Tetragon eBPF", id="btn-ebpf-on", classes="infra-kind-btn")
+                    yield Button("Posture only", id="btn-ebpf-off", classes="infra-kind-btn")
+
+            # Flow 2: 1-Token UpCloud Account Auto-Discovery
+            with Vertical(id="pane-flow-upcloud_auto"):
+                yield Static(
+                    "Paste one read-only UpCloud API token to auto-discover and connect all "
+                    "Managed Load Balancers, Managed PostgreSQL DBs, and UKS clusters.",
+                    classes="infra-help-note",
+                )
+                yield Static("Read-only UpCloud API token (AES-256-GCM encrypted)", classes="infra-field-label")
+                yield Input(placeholder="ucat_...", password=True, id="inp-upcloud-token")
+                yield Static("Repo manifest path (optional, for Auto-PRs)", classes="infra-field-label")
+                yield Input(placeholder="e.g. infra/upcloud/k8s/platform.yaml", id="inp-upcloud-manifest")
+
+            # Flow 3: Single Target (HTTPS / LB / PG / Standalone eBPF / Telemetry / GitHub App)
+            with Vertical(id="pane-flow-single"):
+                yield Static("Target type", classes="infra-field-label")
+                with Horizontal(classes="infra-kind-row"):
+                    for k, lbl in self._SINGLE_KINDS[:3]:
+                        yield Button(lbl, id=f"btn-kind-{k}", classes="infra-kind-btn")
+                with Horizontal(classes="infra-kind-row"):
+                    for k, lbl in self._SINGLE_KINDS[3:]:
+                        yield Button(lbl, id=f"btn-kind-{k}", classes="infra-kind-btn")
+                yield Static("Target display name", classes="infra-field-label")
+                yield Input(placeholder="e.g. prod-https-lb or prod-postgres", id="inp-infra-name")
+                yield Static("Public HTTPS Endpoint URL (optional for UpCloud LB)", classes="infra-field-label")
+                yield Input(placeholder="https://api.example.com", id="inp-infra-endpoint")
+                yield Static("UpCloud Resource UUID (LB or Managed PG UUID, optional)", classes="infra-field-label")
+                yield Input(placeholder="0a1b2c3d-...", id="inp-infra-uuid")
+                yield Static("Read-only API token (optional, AES-256-GCM encrypted)", classes="infra-field-label")
+                yield Input(placeholder="Leave blank for public HTTPS probe or standalone eBPF", password=True, id="inp-infra-token")
+                yield Static("Manifest path in linked repo (optional)", classes="infra-field-label")
+                yield Input(placeholder="infra/upcloud/k8s/platform.yaml", id="inp-infra-manifest")
+
             yield Static("Containment policy", classes="infra-field-label")
             with Horizontal(classes="infra-kind-row"):
                 yield Button("Observe only", id="btn-imode-observe", classes="infra-kind-btn")
                 yield Button("Auto-contain", id="btn-imode-auto_contain", classes="infra-kind-btn")
             yield Static("", id="infra-connect-status")
             with Horizontal(id="infra-connect-footer"):
-                yield Button("Bootstrap Default Suite", id="btn-infra-bootstrap-modal")
-                yield Button("Connect Target", id="btn-infra-save")
+                yield Button("Enable Workspace Shield", id="btn-infra-bootstrap-modal")
+                yield Button("Connect", id="btn-infra-save")
                 yield Button("Cancel (Esc)", id="btn-infra-cancel")
 
     def on_mount(self) -> None:
         self._sync_selection()
 
     def _sync_selection(self) -> None:
-        for k, _ in self._KINDS:
+        for fid, _ in self._FLOWS:
+            self.query_one(f"#btn-flow-{fid}", Button).set_class(self._flow == fid, "selected")
+            self.query_one(f"#pane-flow-{fid}", Vertical).display = self._flow == fid
+        for k, _ in self._SINGLE_KINDS:
             self.query_one(f"#btn-kind-{k}", Button).set_class(self._kind == k, "selected")
+        self.query_one("#btn-ebpf-on", Button).set_class(self._include_ebpf, "selected")
+        self.query_one("#btn-ebpf-off", Button).set_class(not self._include_ebpf, "selected")
         self.query_one("#btn-imode-observe", Button).set_class(self._mode == "observe", "selected")
         self.query_one("#btn-imode-auto_contain", Button).set_class(self._mode == "auto_contain", "selected")
+        save_btn = self.query_one("#btn-infra-save", Button)
+        if self._flow == "k8s_agent":
+            save_btn.label = "Connect Cluster"
+        elif self._flow == "upcloud_auto":
+            save_btn.label = "Discover & Connect"
+        else:
+            save_btn.label = "Connect Target"
 
     def action_cancel(self) -> None:
         self.dismiss(None)
@@ -1518,8 +1587,18 @@ class ConnectInfraModal(ModalScreen[dict[str, Any] | None]):
     @on(Button.Pressed)
     def _handle_btn(self, event: Button.Pressed) -> None:
         bid = event.button.id or ""
-        if bid.startswith("btn-kind-"):
+        if bid.startswith("btn-flow-"):
+            self._flow = bid[len("btn-flow-") :]
+            self.query_one("#infra-connect-status", Static).update("")
+            self._sync_selection()
+        elif bid.startswith("btn-kind-"):
             self._kind = bid[len("btn-kind-") :]
+            self._sync_selection()
+        elif bid == "btn-ebpf-on":
+            self._include_ebpf = True
+            self._sync_selection()
+        elif bid == "btn-ebpf-off":
+            self._include_ebpf = False
             self._sync_selection()
         elif bid == "btn-imode-observe":
             self._mode = "observe"
@@ -1532,8 +1611,57 @@ class ConnectInfraModal(ModalScreen[dict[str, Any] | None]):
         elif bid == "btn-infra-cancel":
             self.dismiss(None)
         elif bid == "btn-infra-save":
+            if self._flow == "k8s_agent":
+                name = self.query_one("#inp-k8s-name", Input).value.strip()
+                ns_raw = self.query_one("#inp-k8s-ns", Input).value.strip()
+                manifest = self.query_one("#inp-k8s-manifest", Input).value.strip()
+                if not name:
+                    self.query_one("#infra-connect-status", Static).update(
+                        Text("Please enter a cluster name.", style=f"bold {CLAY}")
+                    )
+                    return
+                cfg_map: dict[str, Any] = {
+                    "connection_mode": "agent",
+                    "include_ebpf": self._include_ebpf,
+                }
+                watch_ns = [n.strip() for n in ns_raw.split(",") if n.strip()]
+                if watch_ns:
+                    cfg_map["watch_namespaces"] = watch_ns
+                body: dict[str, Any] = {
+                    "name": name,
+                    "target_kind": "k8s_cluster",
+                    "containment_mode": self._mode,
+                    "manifest_path": manifest,
+                    "config": cfg_map,
+                    "credentials": {},
+                }
+                if self._default_repo_id:
+                    body["repo_id"] = self._default_repo_id
+                self.dismiss({"_action": "create", "payload": body})
+                return
+
+            if self._flow == "upcloud_auto":
+                tok = self.query_one("#inp-upcloud-token", Input).value.strip()
+                manifest = self.query_one("#inp-upcloud-manifest", Input).value.strip()
+                if len(tok) < 8:
+                    self.query_one("#infra-connect-status", Static).update(
+                        Text("Please paste a valid read-only UpCloud API token.", style=f"bold {CLAY}")
+                    )
+                    return
+                payload: dict[str, Any] = {
+                    "upcloud_token": tok,
+                    "manifest_path": manifest,
+                    "containment_mode": self._mode,
+                }
+                if self._default_repo_id:
+                    payload["repo_id"] = self._default_repo_id
+                self.dismiss({"_action": "discover_upcloud", "payload": payload})
+                return
+
+            # Single target flow
             name = self.query_one("#inp-infra-name", Input).value.strip()
             ep = self.query_one("#inp-infra-endpoint", Input).value.strip()
+            res_uuid = self.query_one("#inp-infra-uuid", Input).value.strip()
             tok = self.query_one("#inp-infra-token", Input).value.strip()
             manifest = self.query_one("#inp-infra-manifest", Input).value.strip()
             if not name:
@@ -1541,26 +1669,23 @@ class ConnectInfraModal(ModalScreen[dict[str, Any] | None]):
                     Text("Please enter a target display name.", style=f"bold {CLAY}")
                 )
                 return
-            cfg_map: dict[str, Any] = {}
+            cfg_map = {}
             creds_map: dict[str, Any] = {}
-            if self._kind == "k8s_cluster":
+            if self._kind == "upcloud_lb":
                 if ep:
-                    cfg_map["api_server_url"] = ep
-                if tok:
-                    creds_map["bearer_token"] = tok
-            elif self._kind == "upcloud_lb":
-                if ep.startswith(("http://", "https://")):
                     cfg_map["endpoint_url"] = ep
-                elif ep:
-                    cfg_map["lb_uuid"] = ep
+                if res_uuid:
+                    cfg_map["lb_uuid"] = res_uuid
                 if tok:
                     creds_map["upcloud_token"] = tok
             elif self._kind == "upcloud_pg":
-                if ep:
+                if res_uuid:
+                    cfg_map["db_uuid"] = res_uuid
+                elif ep:
                     cfg_map["db_uuid"] = ep
                 if tok:
                     creds_map["upcloud_token"] = tok
-            body: dict[str, Any] = {
+            body = {
                 "name": name,
                 "target_kind": self._kind,
                 "containment_mode": self._mode,
@@ -1648,7 +1773,7 @@ class InfraPolicyModal(ModalScreen[dict[str, Any] | None]):
         if self._mode not in {"observe", "auto_contain"}:
             self._mode = "observe"
         self._enabled = bool(target.get("enabled", True))
-        self._is_ebpf = str(target.get("target_kind") or "") == "ebpf_sensor"
+        self._is_ebpf = str(target.get("target_kind") or "") in {"ebpf_sensor", "k8s_cluster"}
 
     def compose(self) -> ComposeResult:
         card = Vertical(id="infra-policy-dialog")
@@ -3678,11 +3803,18 @@ class WardenRemoteTUI(App[None]):
         if t.get("manifest_path"):
             _kv_line(lt, "Manifest", str(t["manifest_path"]), pal=pal)
         if t.get("has_sensor_token"):
-            _kv_line(lt, "Sensor Auth", "● X-Warden-Sensor-Token configured", pal=pal, value_style=pal.emerald)
+            _kv_line(lt, "Connection", "● Outbound agent (X-Warden-Sensor-Token)", pal=pal, value_style=pal.emerald)
         elif t.get("has_credentials"):
             _kv_line(lt, "Credentials", "● AES-256-GCM encrypted (tenant AAD)", pal=pal, value_style=pal.emerald)
         _kv_line(lt, "Last Checked", relative_time(t.get("last_checked_at")), pal=pal)
-        lt.append("\n\nPress F2 to probe now, p to edit containment policy, or K to pause/resume sandbox.", style=pal.ink_muted)
+        if str(t.get("target_kind") or "") == "k8s_cluster" and t.get("has_sensor_token"):
+            tkey = str(t.get("target_key") or "")
+            lt.append(
+                f"\n\nInstall / refresh cluster agent:\n  warden infra install-manifest {tkey} --rotate-token | kubectl apply -f -",
+                style=pal.ink_muted,
+            )
+        else:
+            lt.append("\n\nPress F2 to probe now, p to edit containment policy, or K to pause/resume sandbox.", style=pal.ink_muted)
         left_body.update(lt)
 
         right_card.border_title = "■ Live posture & probe evidence"
@@ -4807,6 +4939,9 @@ class WardenRemoteTUI(App[None]):
                     return
                 if choice.get("_action") == "bootstrap":
                     self.action_bootstrap_infra()
+                elif choice.get("_action") == "discover_upcloud" and isinstance(choice.get("payload"), dict):
+                    self._set_toast("Discovering UpCloud Load Balancers, Databases & UKS clusters…")
+                    self.run_worker(self._do_discover_upcloud(choice["payload"]))
                 elif choice.get("_action") == "create" and isinstance(choice.get("payload"), dict):
                     self._set_toast(f"Connecting {choice['payload'].get('name', 'target')}…")
                     self.run_worker(self._do_create_infra_target(choice["payload"]))
@@ -4845,15 +4980,62 @@ class WardenRemoteTUI(App[None]):
                 self.api.request, "POST", "/v1/infra/targets", json_body=payload
             )
             t = res.get("target") or {}
-            if res.get("sensor_token"):
+            if res.get("install_command"):
+                tok_body = Text()
+                tok_body.append(
+                    "Apply the read-only outbound Shield agent in your cluster (1 command, zero inbound ports, zero Secrets RBAC):\n\n",
+                    style=self._pal.ink,
+                )
+                tok_body.append(str(res["install_command"]) + "\n\n", style=f"bold {self._pal.emerald}")
+                if res.get("sensor_token"):
+                    tok_body.append("One-time Sensor Token (`X-Warden-Sensor-Token`):\n", style=self._pal.ink_muted)
+                    tok_body.append(str(res["sensor_token"]), style=f"bold {self._pal.ink}")
+                self.push_screen(DetailModal("Kubernetes Cluster Connected", str(t.get("name") or ""), tok_body))
+            elif res.get("sensor_token"):
                 tok_body = Text()
                 tok_body.append("One-time X-Warden-Sensor-Token:\n\n", style=self._pal.ink)
                 tok_body.append(str(res["sensor_token"]), style=f"bold {self._pal.emerald}")
-                self.push_screen(DetailModal("eBPF Sensor Connected", str(t.get("name") or ""), tok_body))
+                self.push_screen(DetailModal("Sensor Connected", str(t.get("name") or ""), tok_body))
             self._set_toast(f"✓ Connected infra target {t.get('name', payload.get('name', ''))}")
             self.action_refresh()
         except Exception as exc:
             self._set_toast(f"✗ Connect infra failed: {exc}", error=True)
+
+    async def _do_discover_upcloud(self, payload: dict[str, Any]) -> None:
+        try:
+            res = await asyncio.to_thread(
+                self.api.request, "POST", "/v1/infra/discover/upcloud", json_body=payload
+            )
+            lbs = res.get("discovered_load_balancers") or []
+            dbs = res.get("discovered_databases") or []
+            clusters = res.get("discovered_k8s_clusters") or []
+            warnings = res.get("warnings") or []
+            body = Text()
+            body.append(
+                f"Connected {len(lbs)} Load Balancer(s) and {len(dbs)} Managed PostgreSQL DB(s).\n",
+                style=f"bold {self._pal.emerald}",
+            )
+            for lb in lbs:
+                body.append(f"  • LB: {lb.get('name', '-')} ({lb.get('zone', '-')}) — {lb.get('uuid', '-')}\n", style=self._pal.ink)
+            for db in dbs:
+                body.append(f"  • PG: {db.get('name', '-')} ({db.get('zone', '-')}) — {db.get('uuid', '-')}\n", style=self._pal.ink)
+            if clusters:
+                body.append(f"\nFound {len(clusters)} UKS Kubernetes cluster(s):\n", style=f"bold {self._pal.ink}")
+                for cl in clusters:
+                    cl_name = str(cl.get("name") or "my-uks")
+                    body.append(f"  • {cl_name} ({cl.get('zone', '-')})\n", style=self._pal.ink)
+                first_cl = str(clusters[0].get("name") or "my-uks")
+                body.append(
+                    f"\nAttach K8s posture + eBPF agent in 1 command:\n  warden infra connect-k8s {first_cl} --yaml | kubectl apply -f -\n",
+                    style=f"bold {self._pal.emerald}",
+                )
+            for w in warnings:
+                body.append(f"\nNote: {w}\n", style=self._pal.ink_muted)
+            self.push_screen(DetailModal("UpCloud Auto-Discovery Complete", "Read-only token encrypted", body))
+            self._set_toast(f"✓ UpCloud discovery: {len(lbs)} LB(s), {len(dbs)} DB(s), {len(clusters)} UKS cluster(s)")
+            self.action_refresh()
+        except Exception as exc:
+            self._set_toast(f"✗ UpCloud discovery failed: {exc}", error=True)
 
     def action_remove_repo_selected(self) -> None:
         if self._active_tab == "infra":

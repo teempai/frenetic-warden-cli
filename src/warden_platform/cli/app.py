@@ -6,6 +6,8 @@ Zero local daemons, zero local containers, zero GitHub PATs, and zero model/API-
 from __future__ import annotations
 
 import json
+import os
+import sys
 import time
 import webbrowser
 from pathlib import Path
@@ -1477,14 +1479,24 @@ def cmd_infra_list(api_url: str | None = typer.Option(None, "--api-url")) -> Non
     console.print(table)
 
 
+def _write_secure_manifest(out_path: Path, content: str) -> None:
+    """Write a manifest containing a cluster sensor token with strict 0o600 permissions."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, content.encode("utf-8"))
+    finally:
+        os.close(fd)
+
+
 @infra_app.command("bootstrap")
 def cmd_infra_bootstrap(
     repo: str | None = typer.Option(None, "--repo", help="Optional `owner/name` repo slug to link for Git-vs-Live drift & PRs."),
-    endpoint_url: str | None = typer.Option(None, "--endpoint-url", help="Public HTTPS endpoint for LoadBalancer posture checks."),
+    endpoint_url: str | None = typer.Option(None, "--endpoint-url", help="Optional public HTTPS endpoint for TLS/redirect posture checks."),
     mode: str = typer.Option("auto_contain", "--mode", help="observe | auto_contain"),
     api_url: str | None = typer.Option(None, "--api-url"),
 ) -> None:
-    """Register the default Live Shield target suite (K8s, Canary, UpCloud LB/PG, GitHub Apps, Telemetry, Tetragon eBPF)."""
+    """Enable workspace-level Live Shield protections (GitHub Apps least-privilege & App Telemetry)."""
     client = _get_client(api_url)
     body: dict[str, object] = {"containment_mode": mode.strip().lower()}
     try:
@@ -1499,22 +1511,218 @@ def cmd_infra_bootstrap(
     created = res.get("created") or []
     queued = res.get("queued_probe_jobs") or []
     console.print(
-        f"[{EMERALD_DARK}]● Bootstrapped {len(res.get('targets') or [])} Live Shield target(s)[/{EMERALD_DARK}] "
+        f"[{EMERALD_DARK}]● Enabled {len(res.get('targets') or [])} workspace Live Shield target(s)[/{EMERALD_DARK}] "
         f"(new={len(created)}, queued_probes={len(queued)})."
     )
-    tokens = res.get("sensor_tokens") or {}
-    for tkey, raw_tok in tokens.items():
+    console.print(
+        "Next: connect Kubernetes clusters with [bold]warden infra connect-k8s <name> --yaml | kubectl apply -f -[/bold]\n"
+        "      or auto-discover UpCloud cloud resources with [bold]warden infra connect-upcloud[/bold]."
+    )
+
+
+@infra_app.command("connect-k8s")
+def cmd_infra_connect_k8s(
+    name: str = typer.Argument(..., help="Display name for your Kubernetes cluster (e.g. prod-uks or eks-eu)."),
+    target_key: str | None = typer.Option(None, "--key", help="Optional stable target key."),
+    repo: str | None = typer.Option(None, "--repo", help="Optional `owner/name` repo to link for Git-vs-Live drift & Auto-PRs."),
+    manifest_path: str = typer.Option("", "--manifest-path", help="Repo manifest path (e.g. k8s/platform.yaml)."),
+    namespaces: str = typer.Option("", "--namespaces", help="Comma-separated namespaces to watch (blank = auto-discover all app namespaces)."),
+    sandbox_namespace: str = typer.Option("", "--sandbox-namespace", help="Optional air-gapped sandbox namespace for strict zero-egress checks."),
+    expect_gvisor: bool = typer.Option(False, "--expect-gvisor", help="Require RuntimeClass/gvisor (runsc) in cluster."),
+    expect_lb_forwarded_headers: bool = typer.Option(False, "--expect-lb-forwarded-headers", help="Require UpCloud LB set_forwarded_headers annotation."),
+    min_replicas: int = typer.Option(1, "--min-replicas", min=0, max=100, help="Minimum replicas expected per watched Deployment."),
+    no_ebpf: bool = typer.Option(False, "--no-ebpf", help="Install posture-only agent without the Tetragon eBPF DaemonSet."),
+    image_pull_secret: str = typer.Option("", "--image-pull-secret", help="Optional K8s imagePullSecret name in `warden-security`."),
+    mode: str = typer.Option("observe", "--mode", help="observe | auto_contain"),
+    stdout_yaml: bool = typer.Option(False, "--yaml", help="Print ONLY raw ready-to-apply YAML to stdout (pipe straight into `kubectl apply -f -`)."),
+    out: Path | None = typer.Option(None, "--out", help="Write ready-to-apply YAML to a chmod-600 file."),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Connect ANY Kubernetes cluster in 1 command using the outbound Shield agent (zero inbound ports, zero Secrets RBAC)."""
+    client = _get_client(api_url)
+    watch_ns = [n.strip() for n in namespaces.split(",") if n.strip()]
+    cfg_map: dict[str, object] = {
+        "connection_mode": "agent",
+        "include_ebpf": not no_ebpf,
+        "min_replicas": min_replicas,
+        "expect_gvisor": expect_gvisor,
+        "expect_lb_forwarded_headers": expect_lb_forwarded_headers,
+    }
+    if watch_ns:
+        cfg_map["watch_namespaces"] = watch_ns
+    if sandbox_namespace.strip():
+        cfg_map["sandbox_namespace"] = sandbox_namespace.strip()
+    if image_pull_secret.strip():
+        cfg_map["image_pull_secret"] = image_pull_secret.strip()
+
+    body: dict[str, object] = {
+        "name": name,
+        "target_kind": "k8s_cluster",
+        "containment_mode": mode.strip().lower(),
+        "manifest_path": manifest_path,
+        "config": cfg_map,
+        "credentials": {},
+    }
+    if target_key:
+        body["target_key"] = target_key
+    try:
+        if repo:
+            body["repo_id"] = client.resolve_repo_id(repo)
+        res = client.request("POST", "/v1/infra/targets", json_body=body)
+    except WardenAPIError as exc:
+        _fail(exc)
+
+    manifest_yaml = str(res.get("install_manifest_yaml") or "")
+    t = res["target"]
+    if out is not None and manifest_yaml:
+        _write_secure_manifest(out, manifest_yaml)
+    if stdout_yaml:
+        sys.stdout.write(manifest_yaml)
+        return
+
+    console.print(
+        f"[{EMERALD_DARK}]✓ Connected Kubernetes cluster `{t['name']}`[/{EMERALD_DARK}] "
+        f"(key=`{t['target_key']}`, mode=outbound-agent, eBPF={'off' if no_ebpf else 'on'})."
+    )
+    if out is not None:
+        console.print(f"Wrote ready-to-apply manifest (chmod 600) to [bold]{out}[/bold].")
+        console.print(f"Apply now: [bold {EMERALD_DARK}]kubectl apply -f {out}[/bold {EMERALD_DARK}]")
+    else:
+        raw_tok = str(res.get("sensor_token") or "")
+        apply_hint = (
+            f"warden infra install-manifest {t['target_key']} --rotate-token | kubectl apply -f -"
+        )
         console.print(
             ledger_panel(
-                f"Target: [bold]{tkey}[/bold]\n"
-                f"One-time Sensor Token (`X-Warden-Sensor-Token`):\n"
-                f"[bold {EMERALD_DARK}]{raw_tok}[/bold {EMERALD_DARK}]\n\n"
-                "Store this in Kubernetes Secret `warden-security/warden-ebpf-bridge-config` as `WARDEN_SENSOR_TOKEN`.\n"
-                "It is stored hashed on the server and will not be displayed again.",
-                title="eBPF Sensor Token Minted",
-                subtitle=tkey,
+                "One-command install (outbound HTTPS only · ZERO Secrets RBAC):\n"
+                f"[bold {EMERALD_DARK}]{apply_hint}[/bold {EMERALD_DARK}]\n\n"
+                + (
+                    f"Or re-run with `--yaml | kubectl apply -f -`.\n"
+                    f"One-time Sensor Token (`X-Warden-Sensor-Token`): {raw_tok}"
+                    if raw_tok
+                    else ""
+                ),
+                title="Kubernetes Shield Agent Ready",
+                subtitle=t["target_key"],
             )
         )
+
+
+@infra_app.command("install-manifest")
+def cmd_infra_install_manifest(
+    target: str = typer.Argument(..., help="Target key, name, or UUID of a connected `k8s_cluster` target."),
+    token: str | None = typer.Option(None, "--token", help="Embed an existing sensor token into the manifest."),
+    rotate_token: bool = typer.Option(False, "--rotate-token", help="Mint a fresh sensor token and embed it directly into the manifest."),
+    no_ebpf: bool | None = typer.Option(None, "--no-ebpf/--with-ebpf", help="Override whether to include the Tetragon eBPF DaemonSet."),
+    image_pull_secret: str | None = typer.Option(None, "--image-pull-secret", help="Optional K8s imagePullSecret name."),
+    out: Path | None = typer.Option(None, "--out", help="Write manifest to a chmod-600 file instead of stdout."),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Print or save the ready-to-apply Kubernetes Shield agent YAML (pipe straight to `kubectl apply -f -`)."""
+    client = _get_client(api_url)
+    try:
+        tid = client.resolve_infra_target_id(target)
+        if rotate_token or token or no_ebpf is not None or image_pull_secret is not None:
+            payload: dict[str, object] = {"rotate_token": rotate_token}
+            if token:
+                payload["sensor_token"] = token
+            if no_ebpf is not None:
+                payload["include_ebpf"] = not no_ebpf
+            if image_pull_secret is not None:
+                payload["image_pull_secret"] = image_pull_secret
+            res = client.request(
+                "POST", f"/v1/infra/targets/{tid}/install-manifest", json_body=payload
+            )
+        else:
+            res = client.request("GET", f"/v1/infra/targets/{tid}/install-manifest")
+    except WardenAPIError as exc:
+        _fail(exc)
+
+    manifest_yaml = str(res.get("manifest_yaml") or "")
+    if out is not None:
+        _write_secure_manifest(out, manifest_yaml)
+        console.print(
+            f"[{EMERALD_DARK}]✓ Wrote Kubernetes Shield manifest (chmod 600) to {out}[/{EMERALD_DARK}]"
+        )
+        return
+    sys.stdout.write(manifest_yaml)
+
+
+@infra_app.command("connect-upcloud")
+def cmd_infra_connect_upcloud(
+    token: str | None = typer.Option(None, "--token", help="Read-only UpCloud REST API token (prompted securely if omitted)."),
+    repo: str | None = typer.Option(None, "--repo", help="Optional `owner/name` repo to link for Git drift & Auto-PRs."),
+    manifest_path: str = typer.Option("", "--manifest-path", help="Optional repo manifest path."),
+    mode: str = typer.Option("observe", "--mode", help="observe | auto_contain"),
+    register_k8s: bool = typer.Option(False, "--register-k8s", help="Also register agent-mode targets for discovered UKS clusters."),
+    no_ebpf: bool = typer.Option(False, "--no-ebpf", help="When used with --register-k8s, disable Tetragon eBPF in generated manifests."),
+    image_pull_secret: str = typer.Option("", "--image-pull-secret", help="Optional K8s imagePullSecret for --register-k8s."),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Auto-discover and connect UpCloud Load Balancers, Managed PostgreSQL, and UKS clusters with 1 read-only token."""
+    raw_token = (token or "").strip()
+    if not raw_token:
+        raw_token = typer.prompt("Read-only UpCloud API token", hide_input=True).strip()
+    if not raw_token:
+        _fail(ValueError("UpCloud API token cannot be empty."))
+
+    client = _get_client(api_url)
+    body: dict[str, object] = {
+        "upcloud_token": raw_token,
+        "manifest_path": manifest_path,
+        "containment_mode": mode.strip().lower(),
+        "register_k8s_clusters": register_k8s,
+        "include_ebpf": not no_ebpf,
+        "image_pull_secret": image_pull_secret.strip(),
+    }
+    try:
+        if repo:
+            body["repo_id"] = client.resolve_repo_id(repo)
+        res = client.request("POST", "/v1/infra/discover/upcloud", json_body=body)
+    except WardenAPIError as exc:
+        _fail(exc)
+
+    lbs = res.get("discovered_load_balancers") or []
+    dbs = res.get("discovered_databases") or []
+    clusters = res.get("discovered_k8s_clusters") or []
+    queued = res.get("queued_probe_jobs") or []
+    warnings = res.get("warnings") or []
+
+    console.print(
+        f"[{EMERALD_DARK}]✓ UpCloud auto-discovery complete:[/{EMERALD_DARK}] "
+        f"{len(lbs)} Load Balancer(s), {len(dbs)} Managed PostgreSQL DB(s), "
+        f"{len(clusters)} UKS cluster(s) (queued {len(queued)} immediate probe(s))."
+    )
+
+    table = ledger_table("Discovered UpCloud Infrastructure")
+    table.add_column("TYPE", no_wrap=True)
+    table.add_column("NAME", style="bold")
+    table.add_column("ZONE", no_wrap=True)
+    table.add_column("UUID")
+    table.add_column("STATE", no_wrap=True)
+    for lb in lbs:
+        table.add_row("UpCloud LB", str(lb.get("name", "-")), str(lb.get("zone", "-")), str(lb.get("uuid", "-")), str(lb.get("operational_state", "-")))
+    for db in dbs:
+        table.add_row("UpCloud PG", str(db.get("name", "-")), str(db.get("zone", "-")), str(db.get("uuid", "-")), str(db.get("state", "-")))
+    for cl in clusters:
+        table.add_row("UKS Cluster", str(cl.get("name", "-")), str(cl.get("zone", "-")), str(cl.get("uuid", "-")), str(cl.get("state", "-")))
+    if lbs or dbs or clusters:
+        console.print(table)
+
+    if clusters and not register_k8s:
+        first_cl = str(clusters[0].get("name") or "my-uks")
+        console.print(
+            f"\nAttach in-cluster K8s posture + eBPF to a UKS cluster in 1 command:\n"
+            f"  [bold {EMERALD_DARK}]warden infra connect-k8s {first_cl} --yaml | kubectl apply -f -[/bold {EMERALD_DARK}]"
+        )
+    elif res.get("sensor_tokens"):
+        for tkey in res["sensor_tokens"]:
+            console.print(
+                f"Apply Shield agent for [bold]{tkey}[/bold]:\n"
+                f"  [bold {EMERALD_DARK}]warden infra install-manifest {tkey} --rotate-token | kubectl apply -f -[/bold {EMERALD_DARK}]"
+            )
+    for w in warnings:
+        console.print(f"[yellow]Note: {w}[/yellow]")
 
 
 @infra_app.command("connect")
@@ -1523,26 +1731,30 @@ def cmd_infra_connect(
     kind: str = typer.Option(
         ...,
         "--kind",
-        help="k8s_cluster | k8s_canary | upcloud_lb | upcloud_pg | github_app | app_telemetry | ebpf_sensor",
+        help="k8s_cluster | upcloud_lb | upcloud_pg | github_app | app_telemetry | ebpf_sensor",
     ),
     target_key: str | None = typer.Option(None, "--key", help="Optional stable key."),
-    repo: str | None = typer.Option(None, "--repo", help="Optional `owner/name` repo to link for Git drift & PRs."),
+    repo: str | None = typer.Option(None, "--repo", help="Optional `owner/name` repo to link for Git drift & Auto-PRs."),
     manifest_path: str = typer.Option("", "--manifest-path", help="Repo manifest path (e.g. infra/upcloud/k8s/platform.yaml)."),
     mode: str = typer.Option("observe", "--mode", help="observe | auto_contain"),
-    api_server_url: str | None = typer.Option(None, "--api-server-url", help="External K8s API URL (HTTPS)."),
-    bearer_token: str | None = typer.Option(None, "--bearer-token", help="Read-only K8s ServiceAccount bearer token."),
+    api_server_url: str | None = typer.Option(None, "--api-server-url", help="Optional pull-mode K8s API URL (omit for recommended outbound agent mode)."),
+    bearer_token: str | None = typer.Option(None, "--bearer-token", help="Read-only K8s ServiceAccount bearer token (pull mode only)."),
+    ca_cert: Path | None = typer.Option(None, "--ca-cert", help="Optional PEM CA certificate file for pull-mode K8s API verification."),
+    namespaces: str = typer.Option("", "--namespaces", help="Optional comma-separated K8s namespaces to watch."),
     endpoint_url: str | None = typer.Option(None, "--endpoint-url", help="External HTTPS LoadBalancer URL."),
     lb_uuid: str | None = typer.Option(None, "--lb-uuid", help="UpCloud LoadBalancer UUID."),
     db_uuid: str | None = typer.Option(None, "--db-uuid", help="UpCloud Managed PostgreSQL UUID."),
     upcloud_token: str | None = typer.Option(None, "--upcloud-token", help="Read-only UpCloud REST API token."),
     api_url: str | None = typer.Option(None, "--api-url"),
 ) -> None:
-    """Connect a live infrastructure target (external customer K8s/UpCloud/eBPF or workspace telemetry)."""
+    """Connect a single live infrastructure target (prefer `connect-k8s` or `connect-upcloud` for easiest setup)."""
     client = _get_client(api_url)
     cfg_map: dict[str, object] = {}
     creds_map: dict[str, object] = {}
     if api_server_url:
         cfg_map["api_server_url"] = api_server_url
+    if namespaces.strip():
+        cfg_map["watch_namespaces"] = [n.strip() for n in namespaces.split(",") if n.strip()]
     if endpoint_url:
         cfg_map["endpoint_url"] = endpoint_url
     if lb_uuid:
@@ -1551,6 +1763,10 @@ def cmd_infra_connect(
         cfg_map["db_uuid"] = db_uuid
     if bearer_token:
         creds_map["bearer_token"] = bearer_token
+    if ca_cert is not None:
+        if not ca_cert.is_file():
+            _fail(ValueError(f"CA certificate file not found: {ca_cert}"))
+        creds_map["ca_cert_pem"] = ca_cert.read_text(encoding="utf-8")
     if upcloud_token:
         creds_map["upcloud_token"] = upcloud_token
 
@@ -1576,12 +1792,22 @@ def cmd_infra_connect(
         f"[{EMERALD_DARK}]✓ Connected {t['name']}[/{EMERALD_DARK}] "
         f"({t['target_kind']}, key=`{t['target_key']}`, mode={t['containment_mode']})."
     )
-    if res.get("sensor_token"):
+    if res.get("install_command"):
+        console.print(
+            ledger_panel(
+                f"Apply cluster agent in 1 command:\n"
+                f"[bold {EMERALD_DARK}]{res['install_command']}[/bold {EMERALD_DARK}]\n\n"
+                f"One-time Sensor Token (`X-Warden-Sensor-Token`): {res.get('sensor_token', '')}",
+                title="Kubernetes Shield Agent Ready",
+                subtitle=t["target_key"],
+            )
+        )
+    elif res.get("sensor_token"):
         console.print(
             ledger_panel(
                 f"One-time Sensor Token (`X-Warden-Sensor-Token`):\n"
                 f"[bold {EMERALD_DARK}]{res['sensor_token']}[/bold {EMERALD_DARK}]",
-                title="eBPF Sensor Token Minted",
+                title="Sensor Token Minted",
                 subtitle=t["target_key"],
             )
         )
