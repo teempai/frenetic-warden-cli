@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 import httpx
 
@@ -168,3 +169,32 @@ class WardenAPIClient:
             ):
                 return str(t["id"])
         raise WardenAPIError(404, f"Infrastructure target {target_ref!r} not found in active workspace.")
+
+    def resolve_fix_id(self, fix_ref: str) -> str:
+        """Accept either a full fix UUID or an unambiguous short prefix (>=6 chars) and resolve to UUID."""
+        cleaned = fix_ref.strip()
+        try:
+            return str(UUID(cleaned))
+        except ValueError:
+            pass
+        prefix = cleaned.lower()
+        if len(prefix) < 6:
+            raise WardenAPIError(
+                400,
+                f"Fix ID prefix {fix_ref!r} is too short; pass at least 6 characters or the full UUID.",
+            )
+        data = self.request("GET", "/v1/fixes")
+        matches = [
+            str(fx["id"])
+            for fx in (data.get("fixes") or [])
+            if str(fx.get("id") or "").lower().startswith(prefix)
+        ]
+        if not matches:
+            raise WardenAPIError(404, f"Fix {fix_ref!r} not found in active workspace.")
+        if len(matches) > 1:
+            sample = ", ".join(m[:12] for m in matches[:4])
+            raise WardenAPIError(
+                409,
+                f"Fix ID prefix {fix_ref!r} matched {len(matches)} fixes ({sample}); provide more characters.",
+            )
+        return matches[0]

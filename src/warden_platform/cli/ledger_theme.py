@@ -351,7 +351,7 @@ def format_fix_progress(
         "BUILD_PASSED": (3, "Built"),
         "LOCKFILE_VERIFIED": (2, "Lockfile"),
         "DIFF_APPLIES": (1, "Applies"),
-        "PENDING": (0, "Pending"),
+        "PENDING": (0, "Manual check"),
     }
     if st == "FAILED":
         return Text("✗ Failed", style=f"bold {CLAY}")
@@ -398,6 +398,8 @@ def format_fix_checklist(validation_status: str | None, *, dark: bool = False) -
         else:
             out.append("○ ", style=pal.ink_faint)
             out.append(label, style=pal.ink_muted)
+    if st == "PENDING":
+        out.append("  (manual verification required)", style=f"bold {pal.ochre}")
     return out
 
 

@@ -28,29 +28,39 @@ uv tool upgrade frenetic-warden-cli
 ## Quickstart
 
 ```bash
-# 1. Sign in with GitHub (or pass `--invite inv_...` if you received an invite code)
+# 1. Sign in with GitHub (pass `--corpus off` to opt out of anonymized vulnerability patterns at setup)
 warden login
 
 # 2. Connect the read-only Frenetic Warden GitHub App to your repositories
 warden connect --app core
 
-# 3. Launch the interactive remote TUI
+# 3. View actionable verified fixes and top product/CI risks (or launch the TUI)
+warden summary
 warden tui
 ```
 
 ## Common Commands
 
 ```bash
-warden whoami                          # Inspect active workspace, quotas, and settings
+warden summary                         # Actionable summary: verified fixes first, top risks, coverage
+warden whoami                          # Inspect active workspace, quotas, and privacy settings
 warden repos list                      # List connected repositories and baseline build status
 warden scan owner/repo                 # Run snapshot, CVE match, Tier-1 SAST/IaC, and code audit
 warden audit owner/repo                # Run on-demand first-party source-code security audit
 warden baseline owner/repo             # Run offline install + build + test baseline check
-warden audits list                     # List open CVE, secret, Actions, IaC, and code findings
+warden audits list --severity CRITICAL # Filter open findings (--track, --severity, --search, --limit)
 warden fixes list                      # Review verified patches and sandbox verification results
+warden fixes show <fix-id-prefix>      # Inspect diff, verification checks, and privacy receipt
 warden policy set owner/repo --mode safe_deps --draft
-warden connect --app rollout           # Opt-in companion PR rollout GitHub App
-warden fixes open-pr <fix-id> --dry-run
+warden connect --app rollout           # Opt-in companion PR rollout GitHub App (alias: --app auto-pr)
+warden fixes open-pr <fix-id-prefix> --dry-run
+warden privacy corpus off              # Opt out of anonymized vulnerability patterns anytime (on|off)
 warden members invite --role member    # Invite teammates into your workspace
+warden workspace create "My Org" --corpus off
 warden workspace rename "My Org"       # Rename your active workspace
 ```
+
+## Data Handling & Privacy
+
+- Repository source code is analyzed ephemerally on EU (Helsinki) workers and discarded immediately after each job — source code is never stored persistently.
+- Anonymized vulnerability/fix pattern contribution is **ON by default** to improve remediation quality (only anonymized vulnerability/fix patterns are collected; no repository source code is stored) and can be toggled **off or on** at workspace creation (`warden login --corpus off`, `warden workspace create "My Org" --corpus off`) or anytime later (`warden privacy corpus off` / `on`).

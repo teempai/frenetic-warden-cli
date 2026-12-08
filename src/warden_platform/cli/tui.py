@@ -813,7 +813,7 @@ class RepoPolicyModal(ModalScreen[dict[str, Any] | None]):
             if self._api is None:
                 pal = get_palette(bool(getattr(self.app, "_dark_mode", False)))
                 self.query_one("#setup-url-box", Static).update(
-                    Text("Run `warden connect --app auto-pr` to connect GitHub Auto-PR.", style=pal.ink_muted)
+                    Text("Run `warden connect --app rollout` to connect GitHub Auto-PR.", style=pal.ink_muted)
                 )
             return
         self._setup_requested = True

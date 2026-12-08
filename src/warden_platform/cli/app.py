@@ -67,7 +67,9 @@ triage_app = typer.Typer(
 fixes_app = typer.Typer(help="Review verified patches, diffs, and sandbox validation results.")
 policy_app = typer.Typer(help="Configure per-repository Auto-PR and sandbox test policies.")
 rollout_app = typer.Typer(help="Inspect Rollout Pull Requests and toggle workspace kill switch.")
-privacy_app = typer.Typer(help="Manage workspace privacy & Enterprise anonymized corpus opt-out.")
+privacy_app = typer.Typer(
+    help="Manage workspace privacy & anonymized vulnerability-pattern corpus opt-out/opt-in."
+)
 auth_app = typer.Typer(help="Manage linked sign-in identities.")
 workspace_app = typer.Typer(help="List, switch, join, claim, or rename workspaces.")
 members_app = typer.Typer(help="Invite and manage members of the active workspace.")
@@ -119,6 +121,49 @@ def _fail(exc: Exception) -> None:
 # ----------------------------------------------------------------------
 
 
+_TRACK_ALIASES: dict[str, str] = {
+    "cve": "cve_reactive",
+    "cves": "cve_reactive",
+    "secrets": "tier1_gitleaks",
+    "secret": "tier1_gitleaks",
+    "gitleaks": "tier1_gitleaks",
+    "actions": "tier1_zizmor",
+    "ci": "tier1_zizmor",
+    "zizmor": "tier1_zizmor",
+    "iac": "tier1_trivy",
+    "trivy": "tier1_trivy",
+    "sast": "tier1_sast",
+    "code": "code_audit",
+    "code-audit": "code_audit",
+    "drift": "infra_drift",
+    "runtime": "runtime_incident",
+}
+
+
+def _normalize_track_filter(raw: str | None) -> str | None:
+    if not raw or not raw.strip():
+        return None
+    key = raw.strip().lower()
+    return _TRACK_ALIASES.get(key, key)
+
+
+def _extract_manual_check_reason(fx: dict[str, object]) -> str:
+    attempts = fx.get("attempts")
+    if not isinstance(attempts, list) or not attempts:
+        return ""
+    chosen = next(
+        (a for a in reversed(attempts) if isinstance(a, dict) and a.get("is_chosen")),
+        attempts[-1] if isinstance(attempts[-1], dict) else None,
+    )
+    if not isinstance(chosen, dict):
+        return ""
+    reason = str(chosen.get("failure_summary_sanitized") or "").strip()
+    if reason:
+        return reason
+    cat = str(chosen.get("failure_category") or "").strip()
+    return cat
+
+
 @app.command("login")
 def cmd_login(
     provider: str = typer.Option("github", "--provider", help="Sign-in provider (default: github)."),
@@ -129,11 +174,22 @@ def cmd_login(
         "-w",
         help="Optional display name for your new workspace on first sign-in.",
     ),
+    corpus: str = typer.Option(
+        "on",
+        "--corpus",
+        help=(
+            "Anonymized vulnerability-pattern corpus contribution: on (default) | off. "
+            "Only anonymized vulnerability/fix patterns are collected; no repository source code is stored."
+        ),
+    ),
     no_browser: bool = typer.Option(False, "--no-browser", help="Print login URL without opening a browser."),
     poll_timeout: int = typer.Option(180, "--timeout", help="Seconds to wait for browser completion."),
     api_url: str | None = typer.Option(None, "--api-url", help="Override Control Plane API URL."),
 ) -> None:
     """Sign in to Frenetic Warden Platform (stores a scoped session token in OS keyring)."""
+    corpus_val = corpus.strip().lower()
+    if corpus_val not in {"on", "off"}:
+        _fail(ValueError("`--corpus` must be `on` or `off`."))
     client = _get_client(api_url)
     start_body: dict[str, object] = {"provider": provider, "invite_code": invite}
     if workspace is not None:
@@ -157,7 +213,9 @@ def cmd_login(
         ledger_panel(
             f"Open: [bold {EMERALD_DARK}]{url}[/bold {EMERALD_DARK}]\n"
             f"Code: [bold]{user_code}[/bold]\n"
-            f"Provider: {provider}",
+            f"Provider: {provider}\n"
+            f"Privacy: Ephemeral analysis only (no source code stored). Anonymized vulnerability-pattern corpus is "
+            f"{'ON by default' if corpus_val == 'on' else 'set to OFF on sign-in'} (`warden privacy corpus on|off`).",
             title="Frenetic Warden Sign-In",
             subtitle=provider,
         )
@@ -180,9 +238,37 @@ def cmd_login(
         st = poll.get("status")
         if st == "approved" and poll.get("api_token"):
             backend = client.token_store.save_token(poll["api_token"], api_url=client.api_url)
-            console.print(
-                f"[bold {EMERALD_DARK}]● Signed in.[/bold {EMERALD_DARK}] Session token stored securely ({backend})."
-            )
+            if backend == "keyring":
+                console.print(
+                    f"[bold {EMERALD_DARK}]● Signed in.[/bold {EMERALD_DARK}] Session token stored in OS keyring."
+                )
+            else:
+                console.print(
+                    f"[bold {OCHRE_DARK}]● Signed in (plaintext file fallback).[/bold {OCHRE_DARK}] "
+                    f"OS keyring unavailable — token written in plaintext to `{client.token_store.token_file}` (mode 0600). "
+                    "For headless/CI machines, prefer setting `WARDEN_API_TOKEN`."
+                )
+            if corpus_val == "off":
+                try:
+                    client.request(
+                        "PATCH",
+                        "/v1/tenant/privacy",
+                        json_body={"contribute_anonymized_corpus": False},
+                    )
+                    console.print(
+                        f"[{INK_MUTED}]Anonymized vulnerability-pattern corpus: OFF (opted out). "
+                        f"Re-enable anytime with `warden privacy corpus on`.[/{INK_MUTED}]"
+                    )
+                except WardenAPIError as exc:
+                    console.print(
+                        f"[{OCHRE_DARK}]Warning: signed in, but could not disable corpus on active workspace ({exc.detail}). "
+                        f"Run `warden privacy corpus off` as a workspace admin.[/{OCHRE_DARK}]"
+                    )
+            else:
+                console.print(
+                    f"[{INK_MUTED}]Anonymized corpus: ON by default (collects only anonymized vulnerability/fix patterns; "
+                    f"no repository source code is stored). Opt out anytime with `warden privacy corpus off`.[/{INK_MUTED}]"
+                )
             return
         if st == "denied":
             _fail(RuntimeError(f"Access denied: {poll.get('error') or 'beta_access_required'}"))
@@ -268,7 +354,7 @@ def cmd_whoami(
     elif data.get("rollout_app_connected") is False:
         auto_pr_state = (
             f"[{OCHRE_DARK}]Not connected[/{OCHRE_DARK}] "
-            "(read-only; run `warden connect --app auto-pr` to enable PRs)"
+            "(read-only; run `warden connect --app rollout` to enable PRs)"
         )
     elif data.get("rollout_app_connected") is True:
         r_count = int(data.get("rollout_repos_count") or 0)
@@ -304,8 +390,13 @@ def cmd_whoami(
             f"[bold]Repo Quota:[/bold] {repo_line}\n"
             f"[bold]Auto-PR:[/bold] {auto_pr_state}"
             f"{shield_line}\n"
-            f"[bold]Anonymized Corpus:[/bold] {'ON (default)' if tenant['contribute_anonymized_corpus'] else 'OPTED OUT (Enterprise)'}"
-            f"{claim_line}",
+            f"[bold]Anonymized Corpus:[/bold] "
+            + (
+                "ON (default) — anonymized vulnerability patterns only, no source code stored (opt out: `warden privacy corpus off`)"
+                if tenant["contribute_anonymized_corpus"]
+                else "OFF (opted out; opt in: `warden privacy corpus on`)"
+            )
+            + f"{claim_line}",
             title="Frenetic Warden Session",
             subtitle=tenant["slug"],
         )
@@ -392,20 +483,38 @@ def cmd_workspace_create(
         "--invite",
         help="Optional platform invite code (`inv_...`) if not already allowlisted.",
     ),
+    corpus: str = typer.Option(
+        "on",
+        "--corpus",
+        help=(
+            "Anonymized vulnerability-pattern corpus contribution: on (default) | off. "
+            "Only anonymized vulnerability/fix patterns are collected; no repository source code is stored."
+        ),
+    ),
     api_url: str | None = typer.Option(None, "--api-url"),
 ) -> None:
     """Claim your single owned workspace (available to allowlisted users or platform invite holders)."""
+    corpus_val = corpus.strip().lower()
+    if corpus_val not in {"on", "off"}:
+        _fail(ValueError("`--corpus` must be `on` or `off`."))
     client = _get_client(api_url)
     body: dict[str, object] = {"name": name}
     if invite is not None:
         body["invite_code"] = invite
+    if corpus_val == "off":
+        body["contribute_anonymized_corpus"] = False
     try:
         res = client.request("POST", "/v1/workspaces", json_body=body)
     except WardenAPIError as exc:
         _fail(exc)
     ws = res["workspace"]
+    corpus_note = (
+        "anonymized corpus ON (default; opt out: `warden privacy corpus off`)"
+        if ws.get("contribute_anonymized_corpus", corpus_val == "on")
+        else "anonymized corpus OFF (opted out; opt in: `warden privacy corpus on`)"
+    )
     console.print(
-        f"[green]Created and activated workspace {ws['name']} (`{ws['slug']}`, max {ws['max_repos']} repos).[/green]"
+        f"[green]Created and activated workspace {ws['name']} (`{ws['slug']}`, max {ws['max_repos']} repos, {corpus_note}).[/green]"
     )
 
 
@@ -577,7 +686,7 @@ def cmd_connect(
     app_kind: str = typer.Option(
         "core",
         "--app",
-        help="GitHub App to install: `core` (read-only + Checks/SARIF) or `auto-pr` (opt-in PR writes).",
+        help="GitHub App to install: `core` (read-only + Checks/SARIF) or `rollout` (opt-in PR writes; alias `auto-pr`).",
     ),
     installation_id: int | None = typer.Option(None, "--installation-id", min=1, help="Verify an existing installation directly."),
     no_browser: bool = typer.Option(False, "--no-browser"),
@@ -586,12 +695,12 @@ def cmd_connect(
     """Connect GitHub organizations/repositories via signed Two-App installation handshake."""
     kind_map = {
         "core": "core_readonly",
+        "rollout": "rollout_write",
         "auto-pr": "rollout_write",
         "autopr": "rollout_write",
-        "rollout": "rollout_write",
     }
     if app_kind not in kind_map:
-        _fail(ValueError("`--app` must be `core` (read-only) or `auto-pr` (opt-in PR writes)."))
+        _fail(ValueError("`--app` must be `core` (read-only) or `rollout` (opt-in PR writes; alias `auto-pr`)."))
     client = _get_client(api_url)
     try:
         res = client.request(
@@ -603,17 +712,188 @@ def cmd_connect(
         _fail(exc)
 
     url = res["install_url"]
+    if kind_map[app_kind] == "core_readonly":
+        disclosure = (
+            "What happens next: Installing immediately runs an ephemeral snapshot, CVE match, Tier-1 scan, "
+            "and code audit on EU (Helsinki) workers. Repository source code is discarded immediately after "
+            "each job (never stored persistently). Only anonymized vulnerability/fix patterns are collected "
+            "by default; opt out anytime with `warden privacy corpus off`."
+        )
+    else:
+        disclosure = (
+            "What happens next: Grants opt-in Pull Request write access (scoped branches + PRs only; never "
+            "pushes directly to default branches or modifies `.github/workflows/*`). Pause all PR writes "
+            "instantly with `warden rollout kill-switch on`."
+        )
     console.print(
         ledger_panel(
             f"App: [bold]{res['app_slug']}[/bold] ({res['app_kind']})\n"
             f"Install URL: [bold {EMERALD_DARK}]{url}[/bold {EMERALD_DARK}]\n"
-            f"Expires: {res['expires_at']}",
+            f"Expires: {res['expires_at']}\n\n"
+            f"[{INK_MUTED}]{disclosure}[/{INK_MUTED}]",
             title="Connect GitHub App",
             subtitle="Two-App Handshake",
         )
     )
     if not no_browser:
         webbrowser.open(url)
+
+
+def _render_summary(*, repo: str | None, api_url: str | None) -> None:
+    """Lead with actionable verified fixes, top compound/product risks, and coverage status."""
+    client = _get_client(api_url)
+    try:
+        repo_id = client.resolve_repo_id(repo) if repo else None
+        repos_data = client.request("GET", "/v1/repos")
+        fixes_data = client.request(
+            "GET", "/v1/fixes", params={"repo_id": repo_id} if repo_id else None
+        )
+        audit_params: dict[str, str] = {"status": "OPEN", "limit": "10"}
+        if repo_id:
+            audit_params["repo_id"] = repo_id
+        audits_data = client.request("GET", "/v1/audits", params=audit_params)
+        triage_params: dict[str, str] = {"limit": "25", "include_all": "true"}
+        if repo_id:
+            triage_params["repo_id"] = repo_id
+        triage_data = client.request("GET", "/v1/triage", params=triage_params)
+    except WardenAPIError as exc:
+        _fail(exc)
+
+    repos = repos_data.get("repos") or []
+    if repo_id:
+        repos = [r for r in repos if str(r.get("id")) == repo_id]
+    fixes = [
+        fx for fx in (fixes_data.get("fixes") or [])
+        if str(fx.get("resolution_status") or "OPEN").upper() == "OPEN"
+    ]
+    ready_fixes = [
+        fx for fx in fixes
+        if str(fx.get("validation_status") or "").upper() in {
+            "TESTS_PASSED", "BUILD_PASSED", "LOCKFILE_VERIFIED", "DIFF_APPLIES"
+        }
+    ]
+    manual_fixes = [
+        fx for fx in fixes
+        if str(fx.get("validation_status") or "").upper() == "PENDING"
+    ]
+
+    # 1. Lead with actionable verified fixes
+    fix_caption = f"{len(ready_fixes)} verified ready · {len(manual_fixes)} manual check"
+    if fixes:
+        fix_table = ledger_table("Actionable Fixes (Start Here)", caption=fix_caption)
+        fix_table.add_column("FIX ID", no_wrap=True)
+        fix_table.add_column("SEV", no_wrap=True)
+        fix_table.add_column("VERIFICATION", no_wrap=True)
+        fix_table.add_column("REVIEW", no_wrap=True)
+        fix_table.add_column("TITLE")
+        for fx in (ready_fixes + manual_fixes)[:10]:
+            fix_table.add_row(
+                str(fx["id"])[:12],
+                format_severity_compact(fx.get("severity")),
+                format_fix_progress(fx.get("validation_status"), on_dark=True),
+                format_review_status(fx.get("review_status"), on_dark=True),
+                str(fx.get("title") or "")[:64],
+            )
+        console.print(fix_table)
+        top_id = str((ready_fixes or manual_fixes)[0]["id"])[:12]
+        console.print(
+            f"[{INK_MUTED}]Inspect diff & receipt: `warden fixes show {top_id}`  ·  "
+            f"All fixes: `warden fixes list`[/{INK_MUTED}]\n"
+        )
+    else:
+        triage_counts = triage_data.get("counts") or {}
+        active = int(triage_counts.get("running") or 0) + int(triage_counts.get("queued") or 0)
+        msg = (
+            f"No open fixes yet ({active} pipeline job(s) currently queued/running — check `warden triage`)."
+            if active
+            else "No open verified fixes awaiting review."
+        )
+        console.print(ledger_panel(msg, title="Actionable Fixes", subtitle="0 open"))
+
+    # 2. Top product & CI supply-chain risks (never dump 600+ raw scanner rows)
+    top_findings = audits_data.get("findings") or []
+    total_open = int(audits_data.get("total_count", len(top_findings)))
+    track_counts = audits_data.get("track_counts") or {}
+    track_summary = " · ".join(
+        f"{format_track_label(k)}: {v}"
+        for k, v in sorted(track_counts.items(), key=lambda kv: (-int(kv[1]), kv[0]))
+    )
+    risk_caption = (
+        f"Top {len(top_findings)} of {total_open} open (product & CI prioritized)"
+        + (f" — {track_summary}" if track_summary else "")
+    )
+    risk_table = ledger_table("Top Priority Risks", caption=risk_caption)
+    risk_table.add_column("SEV", no_wrap=True)
+    risk_table.add_column("TRACK")
+    risk_table.add_column("RULE / ADVISORY")
+    risk_table.add_column("LOCATION")
+    risk_table.add_column("TITLE")
+    for f in top_findings:
+        loc = f"{f['file_path']}:{f['line_number']}" if f.get("file_path") else "-"
+        rule = str(f.get("rule_id") or f.get("advisory_id") or "-")
+        title_txt = str(f.get("title") or "")[:60]
+        if rule == "gha-compound-prt-token-exposure":
+            title_txt = f"[COMPOUND CI] {title_txt}"[:60]
+        risk_table.add_row(
+            format_severity_compact(f.get("severity")),
+            format_track_label(str(f.get("source_track") or "")),
+            rule,
+            loc,
+            title_txt,
+        )
+    console.print(risk_table)
+    if total_open > len(top_findings):
+        console.print(
+            f"[{INK_MUTED}]Filter all {total_open} findings: `warden audits list --severity CRITICAL` "
+            f"or `warden audits list --track actions` (or `cve`, `sast`, `secrets`, `code`).[/{INK_MUTED}]\n"
+        )
+
+    # 3. Repository coverage, detected/unsupported ecosystems, and sandbox baseline summary
+    ecos_by_repo: dict[str, tuple[list[str], list[str]]] = {}
+    for item in triage_data.get("items") or []:
+        if str(item.get("job_type") or "").upper() != "REPO_SNAPSHOT":
+            continue
+        slug = str(item.get("repo_slug") or "")
+        oc = item.get("outcome") if isinstance(item.get("outcome"), dict) else {}
+        if slug and slug not in ecos_by_repo and ("ecosystems" in oc or "unsupported_ecosystems" in oc):
+            ecos_by_repo[slug] = (
+                [str(x) for x in (oc.get("ecosystems") or [])],
+                [str(x) for x in (oc.get("unsupported_ecosystems") or [])],
+            )
+    if repos:
+        cov_table = ledger_table("Repository Coverage & Baselines")
+        cov_table.add_column("REPOSITORY", style="bold")
+        cov_table.add_column("ECOSYSTEMS")
+        cov_table.add_column("SANDBOX BASELINE")
+        cov_table.add_column("AUTO-PR")
+        for r in repos:
+            slug = str(r["github_slug"])
+            ecos, unsup = ecos_by_repo.get(slug, ([], []))
+            eco_str = ", ".join(ecos) if ecos else "-"
+            if unsup:
+                eco_str += f" (unindexed: {', '.join(unsup)})"
+            bl = r.get("latest_baseline")
+            bl_str = f"{bl['status']} ({bl['ecosystem']})" if bl else "not checked"
+            cov_table.add_row(slug, eco_str, bl_str, str(r.get("auto_pr_mode") or "observe"))
+        console.print(cov_table)
+
+
+@app.command("summary")
+def cmd_summary(
+    repo: str | None = typer.Option(None, "--repo", "-r", help="Optional repository `owner/name` slug or UUID."),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Actionable security summary: verified fixes first, top compound/product risks, and coverage."""
+    _render_summary(repo=repo, api_url=api_url)
+
+
+@app.command("status")
+def cmd_status(
+    repo: str | None = typer.Option(None, "--repo", "-r", help="Optional repository `owner/name` slug or UUID."),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Alias for `warden summary` — lead with verified fixes and top product/CI risks."""
+    _render_summary(repo=repo, api_url=api_url)
 
 
 # ----------------------------------------------------------------------
@@ -772,29 +1052,60 @@ def cmd_baseline(
 
 @audits_app.command("list")
 def cmd_audits_list(
-    repo: str | None = typer.Option(None, "--repo"),
-    status_filter: str | None = typer.Option("OPEN", "--status"),
+    repo: str | None = typer.Option(None, "--repo", "-r", help="Filter by repository `owner/name` slug or UUID."),
+    status_filter: str | None = typer.Option("OPEN", "--status", help="OPEN | FIXED | FALSE_POSITIVE | IGNORED"),
+    track: str | None = typer.Option(
+        None,
+        "--track",
+        "-t",
+        help="Filter by scanner track: cve | actions | secrets | sast | iac | code (or full source_track).",
+    ),
+    severity: str | None = typer.Option(
+        None, "--severity", "-s", help="Filter by severity: CRITICAL | HIGH | MEDIUM | LOW."
+    ),
+    search: str | None = typer.Option(None, "--search", "-q", help="Search rule ID, path, title, or package."),
+    limit: int = typer.Option(50, "--limit", "-n", min=1, max=500, help="Maximum findings to display."),
+    offset: int = typer.Option(0, "--offset", min=0, help="Pagination offset."),
     api_url: str | None = typer.Option(None, "--api-url"),
 ) -> None:
-    """List CVE and Day-1 Tier-1 proactive audit findings (secrets, Actions, IaC)."""
+    """List CVE and Day-1 Tier-1 proactive audit findings (product & CI risks ranked first)."""
     client = _get_client(api_url)
     try:
-        params: dict[str, str] = {}
+        params: dict[str, str] = {"limit": str(limit), "offset": str(offset)}
         if repo:
             params["repo_id"] = client.resolve_repo_id(repo)
         if status_filter:
             params["status"] = status_filter
+        norm_track = _normalize_track_filter(track)
+        if norm_track:
+            params["source_track"] = norm_track
+        if severity:
+            params["severity"] = severity.strip().upper()
+        if search and search.strip():
+            params["q"] = search.strip()
         data = client.request("GET", "/v1/audits", params=params)
     except WardenAPIError as exc:
         _fail(exc)
 
-    table = ledger_table("Findings", caption=data.get("advisory_feed"))
+    findings = data.get("findings") or []
+    total_count = int(data.get("total_count", len(findings)))
+    track_counts = data.get("track_counts") or {}
+    header_parts = [f"[bold]Showing {len(findings)} of {total_count} findings[/bold]"]
+    if track_counts:
+        breakdown = " · ".join(
+            f"{format_track_label(k)}: {v}"
+            for k, v in sorted(track_counts.items(), key=lambda kv: (-int(kv[1]), kv[0]))
+        )
+        header_parts.append(f"[{INK_MUTED}]{breakdown}[/{INK_MUTED}]")
+    console.print("  ".join(header_parts))
+
+    table = ledger_table("Findings (Product & CI Prioritized)", caption=data.get("advisory_feed"))
     table.add_column("SEV", no_wrap=True)
     table.add_column("TRACK")
     table.add_column("RULE / ADVISORY")
     table.add_column("LOCATION")
     table.add_column("TITLE")
-    for f in data.get("findings") or []:
+    for f in findings:
         loc = f"{f['file_path']}:{f['line_number']}" if f.get("file_path") else "-"
         table.add_row(
             format_severity_compact(f["severity"]),
@@ -804,6 +1115,12 @@ def cmd_audits_list(
             f["title"][:60],
         )
     console.print(table)
+    if data.get("truncated"):
+        next_offset = offset + len(findings)
+        console.print(
+            f"[{INK_MUTED}]More findings available (`--offset {next_offset}`). "
+            f"Start with verified patches via `warden summary` or `warden fixes list`.[/{INK_MUTED}]"
+        )
 
 
 # ----------------------------------------------------------------------
@@ -1141,22 +1458,41 @@ def cmd_fixes_list(
 
 @fixes_app.command("show")
 def cmd_fixes_show(
-    fix_id: str = typer.Argument(..., help="Fix UUID."),
+    fix_id: str = typer.Argument(
+        ..., help="Fix UUID or short ID prefix (e.g. 12-char ID shown in `warden fixes list`)."
+    ),
     api_url: str | None = typer.Option(None, "--api-url"),
 ) -> None:
-    """Display full patch diff and sandbox verification status."""
+    """Display full patch diff, sandbox verification status, and privacy receipt."""
     client = _get_client(api_url)
     try:
-        data = client.request("GET", f"/v1/fixes/{fix_id}")
+        resolved_id = client.resolve_fix_id(fix_id)
+        data = client.request("GET", f"/v1/fixes/{resolved_id}")
     except WardenAPIError as exc:
         _fail(exc)
     fx = data["fix"]
-    checks_line = format_fix_checklist(fx["validation_status"]).plain
+    val_status = str(fx.get("validation_status") or "PENDING")
+    val_display = f"Manual check ({val_status})" if val_status.upper() == "PENDING" else val_status
+    checks_line = format_fix_checklist(val_status).plain
+    extra_lines: list[str] = []
+    if val_status.upper() == "PENDING":
+        manual_reason = _extract_manual_check_reason(fx)
+        if manual_reason:
+            extra_lines.append(f"Manual Check Reason: {manual_reason}")
+    zdr = fx.get("zdr_receipt")
+    if isinstance(zdr, dict) and zdr:
+        region = zdr.get("inference_region", "eu")
+        zdr_enforced = zdr.get("zero_data_retention_enforced", True)
+        shared = zdr.get("test_output_shared_with_llm", False)
+        extra_lines.append(
+            f"Privacy Receipt: region={region} | zero_data_retention={zdr_enforced} | test_output_shared={shared}"
+        )
+    extra_block = ("\n" + "\n".join(extra_lines)) if extra_lines else ""
     console.print(
         ledger_panel(
             f"[bold]{fx['title']}[/bold]\n"
-            f"Severity: {fx['severity']} | Validation: {fx['validation_status']} | Review: {fx['review_status']}\n"
-            f"Checks: {checks_line}\n\n"
+            f"Severity: {fx['severity']} | Validation: {val_display} | Review: {fx['review_status']}\n"
+            f"Checks: {checks_line}{extra_block}\n\n"
             f"{fx.get('summary') or ''}",
             title=f"Verified Fix {fx['id'][:12]}",
             subtitle=fx["id"],
@@ -1174,7 +1510,9 @@ def cmd_fixes_show(
 
 @fixes_app.command("review")
 def cmd_fixes_review(
-    fix_id: str = typer.Argument(...),
+    fix_id: str = typer.Argument(
+        ..., help="Fix UUID or short ID prefix (e.g. 12-char ID shown in `warden fixes list`)."
+    ),
     status_val: str = typer.Option(..., "--status", help="APPROVED | NEEDS_CHANGES | REJECTED | FALSE_POSITIVE"),
     notes: str = typer.Option("", "--notes"),
     api_url: str | None = typer.Option(None, "--api-url"),
@@ -1182,9 +1520,10 @@ def cmd_fixes_review(
     """Record a human review verdict on a proposed fix."""
     client = _get_client(api_url)
     try:
+        resolved_id = client.resolve_fix_id(fix_id)
         res = client.request(
             "POST",
-            f"/v1/fixes/{fix_id}/review",
+            f"/v1/fixes/{resolved_id}/review",
             json_body={"review_status": status_val.upper(), "notes": notes},
         )
     except WardenAPIError as exc:
@@ -1194,14 +1533,17 @@ def cmd_fixes_review(
 
 @fixes_app.command("open-pr")
 def cmd_fixes_open_pr(
-    fix_id: str = typer.Argument(...),
+    fix_id: str = typer.Argument(
+        ..., help="Fix UUID or short ID prefix (e.g. 12-char ID shown in `warden fixes list`)."
+    ),
     dry_run: bool = typer.Option(False, "--dry-run", help="Preview rollout PR without pushing."),
     api_url: str | None = typer.Option(None, "--api-url"),
 ) -> None:
     """Open a verified Pull Request via the companion `Frenetic Warden Rollout` GitHub App."""
     client = _get_client(api_url)
     try:
-        res = client.request("POST", f"/v1/fixes/{fix_id}/open-pr", json_body={"dry_run": dry_run})
+        resolved_id = client.resolve_fix_id(fix_id)
+        res = client.request("POST", f"/v1/fixes/{resolved_id}/open-pr", json_body={"dry_run": dry_run})
     except WardenAPIError as exc:
         _fail(exc)
     console.print_json(json.dumps(res["result"]))
@@ -1287,10 +1629,13 @@ def cmd_rollout_kill_switch(
 
 @privacy_app.command("corpus")
 def cmd_privacy_corpus(
-    state: str = typer.Argument(..., help="on | off (Enterprise opt-out)"),
+    state: str = typer.Argument(
+        ...,
+        help="on | off (on by default; collects only anonymized vulnerability/fix patterns, never stores source code).",
+    ),
     api_url: str | None = typer.Option(None, "--api-url"),
 ) -> None:
-    """Toggle contribution of AST-anonymized vulnerability/fix samples (Enterprise opt-out)."""
+    """Toggle contribution of anonymized vulnerability/fix patterns (no repository source code is stored)."""
     val = state.strip().lower()
     if val not in {"on", "off"}:
         _fail(ValueError("State must be `on` or `off`."))
@@ -1301,10 +1646,15 @@ def cmd_privacy_corpus(
         )
     except WardenAPIError as exc:
         _fail(exc)
-    console.print(
-        f"[bold]Anonymized training corpus contribution:[/bold] "
-        f"{'ON' if res['contribute_anonymized_corpus'] else 'OFF (Enterprise Opt-Out)'}"
-    )
+    if res["contribute_anonymized_corpus"]:
+        console.print(
+            "[bold]Anonymized vulnerability-pattern corpus:[/bold] ON "
+            "(collects only anonymized vulnerability/fix patterns; no repository source code is stored)"
+        )
+    else:
+        console.print(
+            "[bold]Anonymized vulnerability-pattern corpus:[/bold] OFF (opted out — re-enable anytime with `warden privacy corpus on`)"
+        )
 
 
 # ----------------------------------------------------------------------
