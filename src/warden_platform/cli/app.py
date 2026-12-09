@@ -2719,7 +2719,11 @@ def cmd_incidents_show(
 @incidents_app.command("triage")
 def cmd_incidents_triage(
     incident_id: str = typer.Argument(..., help="Runtime incident UUID."),
-    sync: bool = typer.Option(False, "--sync", help="Run triage synchronously and print assessment immediately."),
+    sync: bool = typer.Option(
+        False,
+        "--sync",
+        help="Run fast deterministic triage synchronously on the API node (omit for async worker EU-ZDR LLM triage).",
+    ),
     api_url: str | None = typer.Option(None, "--api-url"),
 ) -> None:
     """Run agentic triage, cross-signal correlation, and severity calibration on an incident."""
