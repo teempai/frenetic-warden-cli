@@ -77,6 +77,10 @@ actions_app = typer.Typer(
     help="Unified outbound Actions: customer containment orders (approve/release) and GitHub PR rollouts.",
     invoke_without_command=True,
 )
+vp_app = typer.Typer(
+    help="Fast surgical virtual patches (shadow LOG -> BLOCK -> auto-retire across Middleware, Cloudflare WAF & Cilium L7).",
+    invoke_without_command=True,
+)
 privacy_app = typer.Typer(
     help="Manage workspace privacy & anonymized vulnerability-pattern corpus opt-out/opt-in."
 )
@@ -101,6 +105,8 @@ app.add_typer(fixes_app, name="fixes")
 app.add_typer(policy_app, name="policy")
 app.add_typer(rollout_app, name="rollout")
 app.add_typer(actions_app, name="actions")
+app.add_typer(vp_app, name="vp")
+app.add_typer(vp_app, name="virtual-patches", hidden=True)
 app.add_typer(privacy_app, name="privacy")
 app.add_typer(admin_app, name="admin")
 admin_app.add_typer(admin_invite_app, name="invite")
@@ -2619,6 +2625,11 @@ def cmd_infra_enable_actuator(
     webhook_url: str = typer.Option("", "--webhook-url", help="Opt-in Tier 2b HTTPS containment webhook URL."),
     webhook_secret: str = typer.Option("", "--webhook-secret", help="HMAC-SHA256 signing secret for --webhook-url."),
     quarantine_sg: str = typer.Option("", "--quarantine-sg", help="AWS quarantine Security Group ID for aws_quarantine_sg."),
+    cloudflare_zone_id: str = typer.Option("", "--cloudflare-zone-id", help="Cloudflare Zone ID for cloudflare_waf_virtual_patch."),
+    cloudflare_api_token: str = typer.Option("", "--cloudflare-api-token", help="Cloudflare API token (Zone Firewall Edit) for cloudflare_waf_virtual_patch."),
+    host_lock: str = typer.Option("", "--host-lock", help="Optional hostname pin for Cloudflare WAF virtual patches (e.g. vp-lab.freneticsecurity.com)."),
+    pod_selector: list[str] = typer.Option([], "--pod-selector", help="Default K8s pod selector key=val for Cilium L7 virtual patches (repeatable)."),
+    service_port: int | None = typer.Option(None, "--service-port", min=1, max=65535, help="Default K8s service port for Cilium L7 virtual patches."),
     creds_file: Path | None = typer.Option(
         None,
         "--creds-file",
@@ -2647,6 +2658,22 @@ def cmd_infra_enable_actuator(
         body["webhook_secret"] = webhook_secret.strip()
     if quarantine_sg.strip():
         body["quarantine_security_group_id"] = quarantine_sg.strip()
+    if cloudflare_zone_id.strip():
+        body["cloudflare_zone_id"] = cloudflare_zone_id.strip()
+    if cloudflare_api_token.strip():
+        body["cloudflare_api_token"] = cloudflare_api_token.strip()
+    if host_lock.strip():
+        body["host_lock"] = host_lock.strip()
+    if pod_selector:
+        sel_map: dict[str, str] = {}
+        for item in pod_selector:
+            if "=" not in item:
+                _fail(ValueError(f"Invalid --pod-selector {item!r}; expected key=value."))
+            k, v = item.split("=", 1)
+            sel_map[k.strip()] = v.strip()
+        body["default_pod_selector"] = sel_map
+    if service_port is not None:
+        body["default_service_port"] = service_port
     if creds_file is not None:
         try:
             parsed_creds = json.loads(creds_file.read_text(encoding="utf-8"))
@@ -3407,6 +3434,266 @@ def cmd_supply_chain_check(
             subtitle=f"{v.get('ecosystem')}:{v.get('package_name')}@{v.get('version')}",
         )
     )
+
+
+@vp_app.callback()
+def cmd_vp_root(
+    ctx: typer.Context,
+    status: str | None = typer.Option(None, "--status", help="Filter by status (SHADOW, ACTIVE_BLOCK, PENDING_APPROVAL, RETIRED, etc.)."),
+    json_out: bool = typer.Option(False, "--json", help="Output raw JSON."),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """List workspace surgical virtual patches when invoked without a subcommand."""
+    if ctx.invoked_subcommand is None:
+        cmd_vp_list(status=status, json_out=json_out, api_url=api_url)
+
+
+@vp_app.command("list")
+def cmd_vp_list(
+    status: str | None = typer.Option(None, "--status", help="Filter by status."),
+    json_out: bool = typer.Option(False, "--json", help="Output raw JSON."),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """List surgical virtual patches, shadow/block telemetry, and target status."""
+    client = _get_client(api_url)
+    params: dict[str, object] = {}
+    if status:
+        params["status"] = status.strip().upper()
+    try:
+        res = client.request("GET", "/v1/virtual-patches", params=params)
+    except WardenAPIError as exc:
+        _fail(exc)
+    if json_out:
+        typer.echo(json.dumps(res, indent=2))
+        return
+    rows = res.get("virtual_patches") or []
+    if not rows:
+        console.print("[dim]No surgical virtual patches found.[/dim]")
+        return
+    tbl = ledger_table(
+        "ID", "Status", "Target", "Primitive", "Route", "Shadow (hits/req)", "Block (hits/req)", "Title"
+    )
+    for vp in rows:
+        spec = vp.get("spec") or {}
+        route = spec.get("route_exact") or spec.get("route_prefix") or "-"
+        tbl.add_row(
+            str(vp.get("id") or "")[:12],
+            str(vp.get("status") or ""),
+            f"{vp.get('enforcement_target') or ''}:{vp.get('target_key') or '-'}",
+            str(spec.get("primitive") or ""),
+            str(route),
+            f"{vp.get('shadow_matched_benign', 0)}/{vp.get('shadow_requests_total', 0)}",
+            f"{vp.get('block_matched_count', 0)}/{vp.get('block_requests_total', 0)}",
+            str(vp.get("title") or "")[:44],
+        )
+    console.print(tbl)
+
+
+@vp_app.command("show")
+def cmd_vp_show(
+    patch_id: str = typer.Argument(..., help="Virtual patch UUID or prefix."),
+    json_out: bool = typer.Option(False, "--json", help="Output raw JSON."),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Inspect a surgical virtual patch spec, compiled artifact, and telemetry."""
+    client = _get_client(api_url)
+    try:
+        listing = client.request("GET", "/v1/virtual-patches", params={"limit": 250})
+        matches = [
+            vp
+            for vp in (listing.get("virtual_patches") or [])
+            if str(vp.get("id") or "").startswith(patch_id.strip())
+        ]
+        if not matches:
+            raise WardenAPIError(f"Virtual patch {patch_id!r} not found.")
+        full_id = matches[0]["id"]
+        res = client.request("GET", f"/v1/virtual-patches/{full_id}")
+    except WardenAPIError as exc:
+        _fail(exc)
+    if json_out:
+        typer.echo(json.dumps(res, indent=2))
+        return
+    vp = res.get("virtual_patch") or {}
+    console.print(
+        ledger_panel(
+            json.dumps(vp, indent=2),
+            title="Surgical Virtual Patch",
+            subtitle=f"{str(vp.get('id') or '')[:12]} · {vp.get('status')}",
+        )
+    )
+
+
+@vp_app.command("create")
+def cmd_vp_create(
+    title: str = typer.Option(..., "--title", help="Short descriptive title."),
+    primitive: str = typer.Option(..., "--primitive", help="Typed primitive (deny_header_present, deny_path_traversal, enforce_param_charset, deny_ssrf_post_dns, restrict_route_cidr, require_auth_header, deny_query_or_body_pattern, surgical_route_disable)."),
+    enforcement_target: str = typer.Option("app_middleware", "--enforcement-target", help="app_middleware | cloudflare_waf | k8s_cilium_l7"),
+    target: str | None = typer.Option(None, "--target", help="Target key, name, or UUID."),
+    route_exact: str = typer.Option("", "--route-exact", help="Exact HTTP route path."),
+    route_prefix: str = typer.Option("", "--route-prefix", help="HTTP route prefix."),
+    methods: str = typer.Option("", "--methods", help="Comma-separated HTTP methods."),
+    header_name: str = typer.Option("", "--header-name", help="Header name."),
+    param_name: str = typer.Option("", "--param-name", help="Query or JSON param name."),
+    match_value: str = typer.Option("", "--match-value", help="Optional header value substring."),
+    allowed_charset: str = typer.Option("", "--allowed-charset", help="Safe charset preset for enforce_param_charset."),
+    allowed_pattern: str = typer.Option("", "--allowed-pattern", help="Linear ReDoS-free regex pattern."),
+    allowed_cidrs: str = typer.Option("", "--allowed-cidrs", help="Comma-separated allowed CIDRs."),
+    literal_tokens: str = typer.Option("", "--literal-tokens", help="Comma-separated exploit literal tokens."),
+    shadow_seconds: int = typer.Option(60, "--shadow-seconds", min=5, max=3600, help="Shadow LOG observation window in seconds."),
+    ttl_seconds: int = typer.Option(86400, "--ttl", min=60, max=604800, help="Auto-expiry TTL in seconds."),
+    start_shadow: bool = typer.Option(False, "--start-shadow", help="Deploy immediately into SHADOW (LOG-only) mode."),
+    auto_promote: bool = typer.Option(False, "--auto-promote", help="Auto-promote to ACTIVE_BLOCK after clean shadow window (requires auto_contain target)."),
+    namespace: str = typer.Option("", "--namespace", help="K8s namespace for k8s_cilium_l7."),
+    pod_selector: list[str] = typer.Option([], "--pod-selector", help="K8s pod selector key=val (repeatable)."),
+    service_port: int = typer.Option(8000, "--service-port", min=1, max=65535),
+    host_lock: str = typer.Option("", "--host-lock", help="Cloudflare WAF host lock."),
+    json_out: bool = typer.Option(False, "--json"),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Create & compile a validated surgical virtual patch."""
+    spec: dict[str, object] = {
+        "primitive": primitive.strip().lower(),
+        "shadow_duration_seconds": shadow_seconds,
+        "ttl_seconds": ttl_seconds,
+    }
+    if route_exact.strip():
+        spec["route_exact"] = route_exact.strip()
+    if route_prefix.strip():
+        spec["route_prefix"] = route_prefix.strip()
+    if methods.strip():
+        spec["methods"] = [m.strip().upper() for m in methods.split(",") if m.strip()]
+    if header_name.strip():
+        spec["header_name"] = header_name.strip()
+    if param_name.strip():
+        spec["param_name"] = param_name.strip()
+    if match_value.strip():
+        spec["match_value"] = match_value.strip()
+    if allowed_charset.strip():
+        spec["allowed_charset"] = allowed_charset.strip()
+    if allowed_pattern.strip():
+        spec["allowed_pattern"] = allowed_pattern.strip()
+    if allowed_cidrs.strip():
+        spec["allowed_cidrs"] = [c.strip() for c in allowed_cidrs.split(",") if c.strip()]
+    if literal_tokens.strip():
+        spec["literal_tokens"] = [t.strip() for t in literal_tokens.split(",") if t.strip()]
+
+    sel_map: dict[str, str] = {}
+    for item in pod_selector:
+        if "=" not in item:
+            _fail(ValueError(f"Invalid --pod-selector {item!r}; expected key=val."))
+        k, v = item.split("=", 1)
+        sel_map[k.strip()] = v.strip()
+
+    client = _get_client(api_url)
+    try:
+        tid = client.resolve_infra_target_id(target) if target else None
+        payload: dict[str, object] = {
+            "title": title,
+            "enforcement_target": enforcement_target.strip().lower(),
+            "spec": spec,
+            "start_shadow": start_shadow,
+            "auto_promote": auto_promote,
+            "namespace": namespace.strip(),
+            "pod_selector_labels": sel_map,
+            "service_port": service_port,
+            "host_lock": host_lock.strip(),
+        }
+        if tid:
+            payload["target_id"] = tid
+        res = client.request("POST", "/v1/virtual-patches", json_body=payload)
+    except WardenAPIError as exc:
+        _fail(exc)
+    if json_out:
+        typer.echo(json.dumps(res, indent=2))
+        return
+    vp = res.get("virtual_patch") or {}
+    console.print(
+        ledger_panel(
+            f"ID: [bold]{vp.get('id')}[/bold]\nStatus: [bold]{vp.get('status')}[/bold]\n"
+            f"Target: {vp.get('enforcement_target')}\nPrimitive: {(vp.get('spec') or {}).get('primitive')}",
+            title="Surgical Virtual Patch Created",
+            subtitle=str(vp.get("id") or "")[:12],
+        )
+    )
+
+
+@vp_app.command("promote")
+def cmd_vp_promote(
+    patch_id: str = typer.Argument(..., help="Virtual patch UUID or prefix."),
+    force: bool = typer.Option(False, "--force", help="Override shadow benign-hit fail-closed check."),
+    json_out: bool = typer.Option(False, "--json"),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Promote a shadow-tested surgical virtual patch to ACTIVE_BLOCK."""
+    client = _get_client(api_url)
+    try:
+        listing = client.request("GET", "/v1/virtual-patches", params={"limit": 250})
+        matches = [
+            vp
+            for vp in (listing.get("virtual_patches") or [])
+            if str(vp.get("id") or "").startswith(patch_id.strip())
+        ]
+        if not matches:
+            raise WardenAPIError(f"Virtual patch {patch_id!r} not found.")
+        res = client.request(
+            "POST",
+            f"/v1/virtual-patches/{matches[0]['id']}/promote",
+            json_body={"force": force},
+        )
+    except WardenAPIError as exc:
+        _fail(exc)
+    if json_out:
+        typer.echo(json.dumps(res, indent=2))
+        return
+    console.print(f"[bold {EMERALD_DARK}]Promoted:[/bold {EMERALD_DARK}] {res.get('detail')}")
+
+
+@vp_app.command("retire")
+def cmd_vp_retire(
+    patch_id: str = typer.Argument(..., help="Virtual patch UUID or prefix."),
+    reason: str = typer.Option("retired_by_operator", "--reason"),
+    json_out: bool = typer.Option(False, "--json"),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Retire and cleanly remove a surgical virtual patch from Middleware, Cloudflare WAF, or Cilium L7."""
+    client = _get_client(api_url)
+    try:
+        listing = client.request("GET", "/v1/virtual-patches", params={"limit": 250})
+        matches = [
+            vp
+            for vp in (listing.get("virtual_patches") or [])
+            if str(vp.get("id") or "").startswith(patch_id.strip())
+        ]
+        if not matches:
+            raise WardenAPIError(f"Virtual patch {patch_id!r} not found.")
+        res = client.request(
+            "POST",
+            f"/v1/virtual-patches/{matches[0]['id']}/retire",
+            json_body={"reason": reason},
+        )
+    except WardenAPIError as exc:
+        _fail(exc)
+    if json_out:
+        typer.echo(json.dumps(res, indent=2))
+        return
+    console.print(f"[bold]Retired:[/bold] {res.get('detail')}")
+
+
+@vp_app.command("evaluate")
+def cmd_vp_evaluate(
+    json_out: bool = typer.Option(False, "--json"),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Trigger immediate shadow-gate, TTL-expiry, and merged-fix auto-retire evaluation."""
+    client = _get_client(api_url)
+    try:
+        res = client.request("POST", "/v1/virtual-patches/evaluate")
+    except WardenAPIError as exc:
+        _fail(exc)
+    if json_out:
+        typer.echo(json.dumps(res, indent=2))
+        return
+    console.print(f"Evaluated virtual patches: {res.get('evaluated')}")
 
 
 @app.command("tui")
