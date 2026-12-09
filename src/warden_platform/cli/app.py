@@ -69,6 +69,10 @@ triage_app = typer.Typer(
 fixes_app = typer.Typer(help="Review verified patches, diffs, and sandbox validation results.")
 policy_app = typer.Typer(help="Configure per-repository Auto-PR and sandbox test policies.")
 rollout_app = typer.Typer(help="Inspect Rollout Pull Requests and toggle workspace kill switch.")
+actions_app = typer.Typer(
+    help="Unified outbound Actions: customer containment orders (approve/release) and GitHub PR rollouts.",
+    invoke_without_command=True,
+)
 privacy_app = typer.Typer(
     help="Manage workspace privacy & anonymized vulnerability-pattern corpus opt-out/opt-in."
 )
@@ -91,6 +95,7 @@ app.add_typer(triage_app, name="triage")
 app.add_typer(fixes_app, name="fixes")
 app.add_typer(policy_app, name="policy")
 app.add_typer(rollout_app, name="rollout")
+app.add_typer(actions_app, name="actions")
 app.add_typer(privacy_app, name="privacy")
 app.add_typer(admin_app, name="admin")
 admin_app.add_typer(admin_invite_app, name="invite")
@@ -2540,16 +2545,19 @@ def cmd_infra_checks(
 @infra_app.command("policy")
 def cmd_infra_policy(
     target: str = typer.Argument(..., help="Target key, name, or UUID."),
-    mode: str | None = typer.Option(None, "--mode", help="observe | auto_contain"),
+    mode: str | None = typer.Option(None, "--mode", help="observe | approve | auto_contain"),
     enabled: bool | None = typer.Option(None, "--enable/--disable"),
-    rotate_token: bool = typer.Option(False, "--rotate-token", help="Rotate one-time sensor token for an eBPF target."),
+    rotate_token: bool = typer.Option(False, "--rotate-token", help="Rotate one-time sensor token for an agent/eBPF target."),
     api_url: str | None = typer.Option(None, "--api-url"),
 ) -> None:
-    """Update containment mode, enabled state, or rotate sensor token for an infrastructure target."""
+    """Update containment mode (`observe` | `approve` | `auto_contain`), enabled state, or sensor token."""
     client = _get_client(api_url)
     body: dict[str, object] = {}
     if mode is not None:
-        body["containment_mode"] = mode.strip().lower()
+        m = mode.strip().lower()
+        if m not in {"observe", "approve", "auto_contain"}:
+            _fail(ValueError("Mode must be `observe`, `approve`, or `auto_contain`."))
+        body["containment_mode"] = m
     if enabled is not None:
         body["enabled"] = enabled
     if rotate_token:
@@ -2572,10 +2580,130 @@ def cmd_infra_policy(
             ledger_panel(
                 f"New Sensor Token (`X-Warden-Sensor-Token`):\n"
                 f"[bold {EMERALD_DARK}]{res['sensor_token']}[/bold {EMERALD_DARK}]",
-                title="eBPF Sensor Token Rotated",
+                title="Sensor Token Rotated",
                 subtitle=t["target_key"],
             )
         )
+
+
+@infra_app.command("enable-actuator")
+def cmd_infra_enable_actuator(
+    target: str = typer.Argument(..., help="Target key, name, or UUID."),
+    actions: str = typer.Option(
+        "",
+        "--actions",
+        help="Comma-separated allowed actions (e.g. k8s_isolate_pod,k8s_rollback_deployment | app_block_ip,app_block_actor | webhook_contain | aws_lockdown_rds | upcloud_pg_lockdown | gcp_sql_lockdown | azure_pg_lockdown).",
+    ),
+    namespaces: str = typer.Option(
+        "",
+        "--namespaces",
+        help="Comma-separated allowed non-protected K8s namespaces (required for Tier 1 K8s actuator).",
+    ),
+    mode: str = typer.Option(
+        "approve",
+        "--mode",
+        help="Containment ladder mode: observe | approve | auto_contain (default: approve).",
+    ),
+    max_per_hour: int = typer.Option(5, "--max-per-hour", min=1, max=60, help="Hourly blast-radius circuit breaker."),
+    ttl: int = typer.Option(1800, "--ttl", min=60, max=604800, help="Default reversible containment TTL in seconds."),
+    preserve_min_availability: bool = typer.Option(
+        True,
+        "--preserve-min-availability/--allow-single-replica",
+        help="Refuse isolating the sole healthy replica of a ReplicaSet.",
+    ),
+    webhook_url: str = typer.Option("", "--webhook-url", help="Opt-in Tier 2b HTTPS containment webhook URL."),
+    webhook_secret: str = typer.Option("", "--webhook-secret", help="HMAC-SHA256 signing secret for --webhook-url."),
+    quarantine_sg: str = typer.Option("", "--quarantine-sg", help="AWS quarantine Security Group ID for aws_quarantine_sg."),
+    creds_file: Path | None = typer.Option(
+        None,
+        "--creds-file",
+        help="Path to JSON file containing opt-in Tier 3 cloud write credentials (strictly separate from read-only creds).",
+    ),
+    rotate_token: bool = typer.Option(False, "--rotate-token", help="Rotate the actuator token (`wact_...`)."),
+    yaml_only: bool = typer.Option(False, "--yaml", help="Print raw K8s actuator YAML to stdout for `| kubectl apply -f -`."),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Opt in a target to active customer-infra containment (Tiers 1–3, strictly separate from read-only agents)."""
+    m = mode.strip().lower()
+    if m not in {"observe", "approve", "auto_contain"}:
+        _fail(ValueError("Mode must be `observe`, `approve`, or `auto_contain`."))
+    body: dict[str, object] = {
+        "allowed_actions": [a.strip() for a in actions.split(",") if a.strip()],
+        "allowed_namespaces": [n.strip() for n in namespaces.split(",") if n.strip()],
+        "containment_mode": m,
+        "max_actions_per_hour": max_per_hour,
+        "default_ttl_seconds": ttl,
+        "preserve_min_availability": preserve_min_availability,
+        "rotate_token": rotate_token,
+    }
+    if webhook_url.strip():
+        body["webhook_url"] = webhook_url.strip()
+    if webhook_secret.strip():
+        body["webhook_secret"] = webhook_secret.strip()
+    if quarantine_sg.strip():
+        body["quarantine_security_group_id"] = quarantine_sg.strip()
+    if creds_file is not None:
+        try:
+            parsed_creds = json.loads(creds_file.read_text(encoding="utf-8"))
+        except Exception as exc:
+            _fail(ValueError(f"Could not read JSON credentials from {creds_file}: {exc}"))
+        if not isinstance(parsed_creds, dict):
+            _fail(ValueError("--creds-file must contain a JSON object."))
+        body["actuator_credentials"] = parsed_creds
+
+    client = _get_client(api_url)
+    try:
+        tid = client.resolve_infra_target_id(target)
+        res = client.request("POST", f"/v1/infra/targets/{tid}/actuator", json_body=body)
+    except WardenAPIError as exc:
+        _fail(exc)
+
+    manifest = str(res.get("actuator_manifest_yaml") or "")
+    if yaml_only:
+        if not manifest:
+            _fail(ValueError("No K8s actuator manifest was rendered (specify --namespaces for a K8s target)."))
+        sys.stdout.write(manifest)
+        return
+
+    t = res["target"]
+    acfg = t.get("actuator_config") or {}
+    lines = [
+        f"Target: [bold]{t['name']}[/bold] (`{t['target_key']}`)",
+        f"Mode: [bold]{t['containment_mode']}[/bold] | Circuit Breaker: {acfg.get('max_actions_per_hour', max_per_hour)}/hr | TTL: {acfg.get('default_ttl_seconds', ttl)}s",
+        f"Allowed Actions: {', '.join(acfg.get('allowed_actions') or [])}",
+    ]
+    if acfg.get("allowed_namespaces"):
+        lines.append(f"Allowed Namespaces: {', '.join(acfg['allowed_namespaces'])}")
+    if res.get("actuator_token"):
+        lines.append(
+            f"\nActuator Token (`X-Warden-Actuator-Token`, shown once):\n"
+            f"[bold {EMERALD_DARK}]{res['actuator_token']}[/bold {EMERALD_DARK}]"
+        )
+    if manifest:
+        lines.append(
+            f"\nDeploy namespace-scoped actuator into your cluster:\n"
+            f"  [bold]warden infra enable-actuator {t['target_key']} --namespaces {','.join(acfg.get('allowed_namespaces') or [])} --rotate-token --yaml | kubectl apply -f -[/bold]"
+        )
+    console.print(ledger_panel("\n".join(lines), title="Opt-In Containment Actuator Enabled", subtitle=t["target_key"]))
+
+
+@infra_app.command("disable-actuator")
+def cmd_infra_disable_actuator(
+    target: str = typer.Argument(..., help="Target key, name, or UUID."),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Revoke actuator token, wipe opt-in write credentials, and reset target to observe mode."""
+    client = _get_client(api_url)
+    try:
+        tid = client.resolve_infra_target_id(target)
+        res = client.request("DELETE", f"/v1/infra/targets/{tid}/actuator")
+    except WardenAPIError as exc:
+        _fail(exc)
+    t = res["target"]
+    console.print(
+        f"[yellow]Disabled containment actuator on {t['target_key']}[/yellow] "
+        f"(token revoked, write credentials wiped, mode={t['containment_mode']})."
+    )
 
 
 @infra_app.command("remove")
@@ -2722,18 +2850,37 @@ def cmd_incidents_list(
     )
 
 
+def _resolve_incident_id(client: WardenAPIClient, raw_id: str) -> str:
+    val = raw_id.strip()
+    if len(val) == 36 and val.count("-") == 4:
+        return val
+    data = client.request("GET", "/v1/incidents", params={"limit": "200"})
+    matches = [
+        str(i["id"])
+        for i in (data.get("incidents") or [])
+        if str(i.get("id") or "").lower().startswith(val.lower())
+    ]
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        raise WardenAPIError(400, f"Ambiguous incident ID prefix `{val}` ({len(matches)} matches).")
+    return val
+
+
 @incidents_app.command("show")
 def cmd_incidents_show(
-    incident_id: str = typer.Argument(..., help="Runtime incident UUID."),
+    incident_id: str = typer.Argument(..., help="Runtime incident UUID or unique prefix."),
     api_url: str | None = typer.Option(None, "--api-url"),
 ) -> None:
-    """Display full live evidence and containment receipts for a runtime incident."""
+    """Display full live evidence, AI triage reasoning, operator runbook, and containment orders."""
     client = _get_client(api_url)
     try:
-        data = client.request("GET", f"/v1/incidents/{incident_id}")
+        resolved = _resolve_incident_id(client, incident_id)
+        data = client.request("GET", f"/v1/incidents/{resolved}")
     except WardenAPIError as exc:
         _fail(exc)
     inc = data["incident"]
+    orders = data.get("containment_orders") or []
     actions = inc.get("containment_actions") or []
     actions_str = (
         "\n".join(
@@ -2762,6 +2909,12 @@ def cmd_incidents_show(
         triage_detail += f"\n[bold]AI Triage Reasoning:[/bold]\n{inc['triage_reasoning']}\n"
     if inc.get("operator_runbook"):
         triage_detail += f"\n[bold]Operator Runbook:[/bold]\n{inc['operator_runbook']}\n"
+    if orders:
+        ord_lines = "\n".join(
+            f"  • [{o.get('status')}] {o.get('action')} ({o.get('tier')}) id={str(o.get('id', ''))[:8]}"
+            for o in orders[:8]
+        )
+        triage_detail += f"\n[bold]Containment Orders (`warden actions`):[/bold]\n{ord_lines}\n"
     console.print(
         ledger_panel(
             f"[bold]{inc['title']}[/bold]\n"
@@ -2781,7 +2934,7 @@ def cmd_incidents_show(
 
 @incidents_app.command("triage")
 def cmd_incidents_triage(
-    incident_id: str = typer.Argument(..., help="Runtime incident UUID."),
+    incident_id: str = typer.Argument(..., help="Runtime incident UUID or unique prefix."),
     sync: bool = typer.Option(
         False,
         "--sync",
@@ -2792,9 +2945,10 @@ def cmd_incidents_triage(
     """Run agentic triage, cross-signal correlation, and severity calibration on an incident."""
     client = _get_client(api_url)
     try:
+        resolved = _resolve_incident_id(client, incident_id)
         res = client.request(
             "POST",
-            f"/v1/incidents/{incident_id}/triage",
+            f"/v1/incidents/{resolved}/triage",
             params={"sync": "true"} if sync else None,
         )
     except WardenAPIError as exc:
@@ -2802,7 +2956,7 @@ def cmd_incidents_triage(
     if sync and isinstance(res.get("assessment"), dict):
         a = res["assessment"]
         console.print(
-            f"[{EMERALD_DARK}]● Triaged incident {incident_id[:12]}[/{EMERALD_DARK}]: "
+            f"[{EMERALD_DARK}]● Triaged incident {resolved[:12]}[/{EMERALD_DARK}]: "
             f"severity={a.get('calibrated_severity')} class={a.get('root_cause_class')} "
             f"conf={a.get('confidence')} action={a.get('recommended_action')}"
         )
@@ -2813,50 +2967,69 @@ def cmd_incidents_triage(
     else:
         console.print(
             f"[{EMERALD_DARK}]● AI triage {res.get('status', 'queued')}[/{EMERALD_DARK}] "
-            f"for incident {incident_id[:12]}"
+            f"for incident {resolved[:12]}"
             + (f" (job {res.get('job_id')})." if res.get("job_id") else ".")
         )
 
 
 @incidents_app.command("contain")
 def cmd_incidents_contain(
-    incident_id: str = typer.Argument(..., help="Runtime incident UUID."),
+    incident_id: str = typer.Argument(..., help="Runtime incident UUID or unique prefix."),
     action: str = typer.Option(
         ...,
         "--action",
-        help="pause_sandbox | enable_rollout_kill_switch | revoke_session | quarantine_alert_only",
+        help="k8s_isolate_pod | k8s_rollback_deployment | app_block_ip | app_block_actor | webhook_contain | aws_quarantine_sg | aws_revoke_iam_sessions | aws_lockdown_rds | upcloud_pg_lockdown | gcp_sql_lockdown | azure_pg_lockdown | pause_sandbox | enable_rollout_kill_switch | revoke_session | quarantine_alert_only",
     ),
     reason: str = typer.Option("Operator-initiated containment", "--reason"),
     session_id: str | None = typer.Option(None, "--session-id"),
+    param: list[str] = typer.Option([], "--param", help="Repeatable key=value parameter override (e.g. --param namespace=prod --param pod=api-1)."),
+    ttl: int | None = typer.Option(None, "--ttl", min=0, max=604800, help="Reversible TTL in seconds."),
+    propose: bool = typer.Option(False, "--propose", help="Stage as PENDING_APPROVAL in `warden actions` instead of executing immediately."),
     api_url: str | None = typer.Option(None, "--api-url"),
 ) -> None:
-    """Apply a reversible containment action to an active runtime incident."""
+    """Apply or propose a reversible containment action (Tiers 1–3 or Control Plane) on an incident."""
     client = _get_client(api_url)
-    body: dict[str, object] = {"action": action.strip(), "reason": reason}
+    extra_params: dict[str, str] = {}
+    for item in param:
+        if "=" not in item:
+            _fail(ValueError(f"Invalid --param `{item}`; expected key=value."))
+        k, v = item.split("=", 1)
+        extra_params[k.strip()] = v.strip()
+    body: dict[str, object] = {
+        "action": action.strip(),
+        "reason": reason,
+        "params": extra_params,
+        "propose_only": propose,
+    }
     if session_id:
         body["session_id"] = session_id
+    if ttl is not None:
+        body["ttl_seconds"] = ttl
     try:
-        res = client.request("POST", f"/v1/incidents/{incident_id}/contain", json_body=body)
+        resolved = _resolve_incident_id(client, incident_id)
+        res = client.request("POST", f"/v1/incidents/{resolved}/contain", json_body=body)
     except WardenAPIError as exc:
         _fail(exc)
     receipt = res.get("receipt") or {}
+    order = res.get("order") or {}
     console.print(
-        f"[bold {CLAY}]■ Contained incident {incident_id[:12]}[/bold {CLAY}]: "
-        f"{receipt.get('action')} ({receipt.get('status')}) — {receipt.get('detail', '')}"
+        f"[bold {CLAY}]■ Containment order {str(order.get('id', ''))[:8]}[/bold {CLAY}]: "
+        f"{receipt.get('action')} ({order.get('status') or receipt.get('status')}) — {receipt.get('detail', '')}"
     )
 
 
 @incidents_app.command("release")
 def cmd_incidents_release(
-    incident_id: str = typer.Argument(..., help="Runtime incident UUID."),
+    incident_id: str = typer.Argument(..., help="Runtime incident UUID or unique prefix."),
     dismiss: bool = typer.Option(False, "--dismiss", help="Mark as DISMISSED instead of RESOLVED."),
     api_url: str | None = typer.Option(None, "--api-url"),
 ) -> None:
     """Reverse active containments and resolve/dismiss a runtime incident."""
     client = _get_client(api_url)
     try:
+        resolved = _resolve_incident_id(client, incident_id)
         res = client.request(
-            "POST", f"/v1/incidents/{incident_id}/release", json_body={"dismiss": dismiss}
+            "POST", f"/v1/incidents/{resolved}/release", json_body={"dismiss": dismiss}
         )
     except WardenAPIError as exc:
         _fail(exc)
@@ -2866,18 +3039,149 @@ def cmd_incidents_release(
     )
 
 
+def _resolve_order_id(client: WardenAPIClient, raw_id: str) -> str:
+    val = raw_id.strip()
+    if len(val) == 36 and val.count("-") == 4:
+        return val
+    data = client.request("GET", "/v1/actions", params={"limit": "200"})
+    matches = [
+        str(o["id"])
+        for o in (data.get("containment_orders") or [])
+        if str(o.get("id") or "").lower().startswith(val.lower())
+    ]
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        raise WardenAPIError(400, f"Ambiguous order ID prefix `{val}` ({len(matches)} matches).")
+    return val
+
+
+def _render_actions_list(*, status_filter: str | None, limit: int, api_url: str | None) -> None:
+    client = _get_client(api_url)
+    params: dict[str, str] = {"limit": str(limit)}
+    if status_filter:
+        params["status"] = status_filter.strip().upper()
+    try:
+        data = client.request("GET", "/v1/actions", params=params)
+    except WardenAPIError as exc:
+        _fail(exc)
+
+    orders = data.get("containment_orders") or []
+    prs = data.get("pull_requests") or []
+    counts = data.get("counts") or {}
+    table = ledger_table("Outbound Actions · Containment Orders & Rollout PRs")
+    table.add_column("TYPE", no_wrap=True)
+    table.add_column("ID / PR", no_wrap=True)
+    table.add_column("STATE", no_wrap=True)
+    table.add_column("ACTION / BRANCH", ratio=2)
+    table.add_column("TARGET / REPO", ratio=2)
+    table.add_column("AGE", no_wrap=True)
+    for o in orders:
+        st = str(o.get("status") or "-")
+        st_color = (
+            OCHRE_DARK
+            if st in {"PENDING_APPROVAL", "DISPATCHED", "RELEASE_PENDING"}
+            else (CLAY if st in {"APPLIED", "FAILED", "REJECTED"} else EMERALD_DARK)
+        )
+        table.add_row(
+            f"[bold]{str(o.get('tier') or 'contain')}[/bold]",
+            str(o.get("id") or "")[:10],
+            f"[{st_color}]{st}[/{st_color}]",
+            str(o.get("action") or "-"),
+            str(o.get("target_key") or o.get("target_name") or "-"),
+            relative_time(o.get("created_at")),
+        )
+    for p in prs:
+        table.add_row(
+            "github_pr",
+            f"#{p.get('pr_number', '-')}",
+            f"[{EMERALD_DARK}]{p.get('status', '-')}[/{EMERALD_DARK}]",
+            str(p.get("branch_name") or "-"),
+            str(p.get("repo_slug") or "-"),
+            relative_time(p.get("updated_at") or p.get("created_at")),
+        )
+    console.print(table)
+    console.print(
+        f"[{INK_MUTED}]Pending approval: {counts.get('pending_approval', 0)} · "
+        f"Active containments: {counts.get('active_containments', 0)} · "
+        f"Open PRs: {counts.get('open_prs', 0)}[/{INK_MUTED}]"
+    )
+
+
+@actions_app.callback()
+def cmd_actions_default(
+    ctx: typer.Context,
+    status_filter: str | None = typer.Option(None, "--status", help="PENDING_APPROVAL | DISPATCHED | APPLIED | RELEASED"),
+    limit: int = typer.Option(50, "--limit", min=1, max=250),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """List all outbound Warden actions (customer containment orders + GitHub PR rollouts)."""
+    if ctx.invoked_subcommand is None:
+        _render_actions_list(status_filter=status_filter, limit=limit, api_url=api_url)
+
+
+@actions_app.command("list")
+def cmd_actions_list(
+    status_filter: str | None = typer.Option(None, "--status", help="PENDING_APPROVAL | DISPATCHED | APPLIED | RELEASED"),
+    limit: int = typer.Option(50, "--limit", min=1, max=250),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """List all outbound containment orders and GitHub PR rollouts."""
+    _render_actions_list(status_filter=status_filter, limit=limit, api_url=api_url)
+
+
+@actions_app.command("approve")
+def cmd_actions_approve(
+    order_id: str = typer.Argument(..., help="Containment order UUID or unique prefix."),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Approve and execute a PENDING_APPROVAL containment order."""
+    client = _get_client(api_url)
+    try:
+        resolved = _resolve_order_id(client, order_id)
+        res = client.request("POST", f"/v1/actions/orders/{resolved}/approve")
+    except WardenAPIError as exc:
+        _fail(exc)
+    order = res["order"]
+    receipt = res.get("receipt") or {}
+    console.print(
+        f"[{EMERALD_DARK}]● Approved order {order['id'][:10]}[/{EMERALD_DARK}]: "
+        f"{order['action']} -> {order['status']} — {receipt.get('detail', '')}"
+    )
+
+
+@actions_app.command("release")
+def cmd_actions_release(
+    order_id: str = typer.Argument(..., help="Containment order UUID or unique prefix."),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Reverse an active containment order or cancel a PENDING_APPROVAL order."""
+    client = _get_client(api_url)
+    try:
+        resolved = _resolve_order_id(client, order_id)
+        res = client.request("POST", f"/v1/actions/orders/{resolved}/release", json_body={})
+    except WardenAPIError as exc:
+        _fail(exc)
+    order = res["order"]
+    console.print(
+        f"[{EMERALD_DARK}]✓ Order {order['id'][:10]} -> {order['status']}[/{EMERALD_DARK}]: "
+        f"{res.get('detail', '')}"
+    )
+
+
 @incidents_app.command("remediate")
 def cmd_incidents_remediate(
-    incident_id: str = typer.Argument(..., help="Runtime incident UUID."),
+    incident_id: str = typer.Argument(..., help="Runtime incident UUID or unique prefix."),
     force: bool = typer.Option(False, "--force", help="Force PR remediation even if triaged as LIVE_DRIFT_ONLY."),
     api_url: str | None = typer.Option(None, "--api-url"),
 ) -> None:
     """Phase 4 closed-loop: hand a live incident off to Stage-2 remediation -> verified hardening PR."""
     client = _get_client(api_url)
     try:
+        resolved = _resolve_incident_id(client, incident_id)
         res = client.request(
             "POST",
-            f"/v1/incidents/{incident_id}/remediate",
+            f"/v1/incidents/{resolved}/remediate",
             params={"force": "true"} if force else None,
         )
     except WardenAPIError as exc:

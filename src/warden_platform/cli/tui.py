@@ -126,7 +126,7 @@ _TAB_META: list[tuple[str, str, str]] = [
     ("advisories", "3", "Advisories"),
     ("triage", "4", "Triage"),
     ("fixes", "5", "Fixes"),
-    ("prs", "6", "PRs"),
+    ("prs", "6", "Actions"),
 ]
 
 _TAB_TABLE_IDS = {
@@ -184,11 +184,12 @@ _TABLE_COLUMNS: dict[str, tuple[tuple[str, str, int], ...]] = {
         ("title", "TITLE", 32),
     ),
     "prs": (
-        ("pr_num", "PR #", 8),
-        ("repo", "REPOSITORY", 24),
-        ("branch", "BRANCH", 26),
-        ("status", "STATUS", 10),
-        ("url", "URL", 46),
+        ("kind", "TYPE", 12),
+        ("status", "STATE", 16),
+        ("action", "ACTION / PR", 24),
+        ("target", "TARGET / REPO", 24),
+        ("detail", "DETAIL", 34),
+        ("age", "AGE", 10),
     ),
 }
 
@@ -389,20 +390,20 @@ class HelpModal(ModalScreen[None]):
     def _build_help_text(pal: LedgerPalette = LIGHT_PALETTE) -> Text:
         t = Text()
         rows = [
-            ("1 – 6", "Switch views: 1 Repos · 2 Infra · 3 Advisories · 4 Triage · 5 Fixes · 6 PRs"),
+            ("1 – 6", "Switch views: 1 Repos · 2 Infra · 3 Advisories · 4 Triage · 5 Fixes · 6 Actions"),
             ("↑ / ↓ / j / k", "Move row cursor and inspect live split detail panes"),
             ("F1  or  ?", "Toggle this keyboard shortcut reference"),
             ("F2  or  s", "Scan repo (1 Repos), Probe target (2 Infra), or AI Triage incident (4 Triage)"),
-            ("F3  or  Enter", "Open full-screen detail inspector (reasoning, live evidence, diff)"),
-            ("F4  or  a", "Approve verified fix OR Contain active runtime incident (4 Triage)"),
+            ("F3  or  Enter", "Open full-screen detail inspector (reasoning, live evidence, receipt, diff)"),
+            ("F4  or  a", "Approve fix / Contain incident (4 Triage) / Approve order (6 Actions)"),
             ("F5  or  o", "Open Pull Request (Fixes) OR Remediate incident → PR (4 Triage)"),
-            ("F6  or  x", "Reject verified fix OR Release/Dismiss runtime incident (4 Triage)"),
+            ("F6  or  x", "Reject fix / Release incident (4 Triage) / Release or cancel order (6 Actions)"),
             ("F7  or  /", "Toggle live filter bar (Esc clears & closes filter)"),
             ("F8  or  e", "Export SARIF 2.1.0 report for selected repository to local file"),
-            ("Click POLICY / p", "Configure Auto-PR rules (1 Repos) OR Containment policy (2 Infra)"),
+            ("Click POLICY / p", "Configure Auto-PR rules (1 Repos) OR Containment ladder (2 Infra)"),
             ("c   or  +", "Connect GitHub repos (1 Repos) OR Infrastructure target (2 Infra)"),
             ("b", "Enable workspace Shield telemetry & GitHub App check (observe mode) on 2 Infra"),
-            ("g", "Cycle 4 Triage source filter: ALL → LIVE → DRIFT → CODE"),
+            ("g", "Cycle filter: 4 Triage (ALL/LIVE/DRIFT/CODE) · 6 Actions (ALL/CONTAINMENT/PRS)"),
             ("K   (Shift+K)", "Pause / resume untrusted sandbox execution (fail-closed kill switch)"),
             ("P   (Shift+P)", "Inspect data handling & toggle anonymized vulnerability corpus opt-out"),
             ("-   or  Del", "Remove selected repo (1 Repos) OR infrastructure target (2 Infra)"),
@@ -420,7 +421,7 @@ class HelpModal(ModalScreen[None]):
         t.append(
             "1 Repos (connect & Auto-PR) → 2 Infra (Live Shield posture, air-gap canary, eBPF) "
             "→ 3 Advisories (global GHSA/OSV/KEV feed) → 4 Triage (unified runtime incidents + drift + code) "
-            "→ 5 Fixes (verified patches) → 6 PRs (Auto-PR Pull Requests).",
+            "→ 5 Fixes (verified patches) → 6 Actions (Containment Orders + Auto-PR Pull Requests).",
             style=pal.ink_muted,
         )
         return t
@@ -1896,7 +1897,7 @@ class InfraPolicyModal(ModalScreen[dict[str, Any] | None]):
         super().__init__()
         self._target = target
         self._mode = str(target.get("containment_mode") or "observe").lower()
-        if self._mode not in {"observe", "auto_contain"}:
+        if self._mode not in {"observe", "approve", "auto_contain"}:
             self._mode = "observe"
         self._enabled = bool(target.get("enabled", True))
         self._is_ebpf = str(target.get("target_kind") or "") in {
@@ -1911,9 +1912,10 @@ class InfraPolicyModal(ModalScreen[dict[str, Any] | None]):
         card.border_title = "■ Infrastructure Shield Policy"
         card.border_subtitle = str(self._target.get("target_key") or self._target.get("name") or "-")
         with card:
-            yield Static("Response mode on CRITICAL breach", classes="ipol-section")
+            yield Static("Containment ladder (observe → approve → auto_contain)", classes="ipol-section")
             with Horizontal(classes="ipol-row"):
                 yield Button("Observe only", id="btn-ipol-observe", classes="ipol-opt")
+                yield Button("Approve (1-click)", id="btn-ipol-approve", classes="ipol-opt")
                 yield Button("Auto-contain", id="btn-ipol-auto_contain", classes="ipol-opt")
             yield Static("Monitoring state", classes="ipol-section")
             with Horizontal(classes="ipol-row"):
@@ -1930,6 +1932,7 @@ class InfraPolicyModal(ModalScreen[dict[str, Any] | None]):
 
     def _sync(self) -> None:
         self.query_one("#btn-ipol-observe", Button).set_class(self._mode == "observe", "selected")
+        self.query_one("#btn-ipol-approve", Button).set_class(self._mode == "approve", "selected")
         self.query_one("#btn-ipol-auto_contain", Button).set_class(self._mode == "auto_contain", "selected")
         self.query_one("#btn-ipol-enabled", Button).set_class(self._enabled, "selected")
         self.query_one("#btn-ipol-paused", Button).set_class(not self._enabled, "selected")
@@ -1942,6 +1945,9 @@ class InfraPolicyModal(ModalScreen[dict[str, Any] | None]):
         bid = event.button.id or ""
         if bid == "btn-ipol-observe":
             self._mode = "observe"
+            self._sync()
+        elif bid == "btn-ipol-approve":
+            self._mode = "approve"
             self._sync()
         elif bid == "btn-ipol-auto_contain":
             self._mode = "auto_contain"
@@ -2172,7 +2178,7 @@ class ContainIncidentModal(ModalScreen[dict[str, str] | None]):
         border-title-background: $ledger-surface;
         padding: 1 2;
     }
-    #contain-buttons {
+    #contain-buttons, #contain-customer-buttons {
         height: auto;
         margin-top: 1;
     }
@@ -2190,9 +2196,10 @@ class ContainIncidentModal(ModalScreen[dict[str, str] | None]):
     }
     """
 
-    def __init__(self, incident: dict[str, Any]) -> None:
+    def __init__(self, incident: dict[str, Any], target: dict[str, Any] | None = None) -> None:
         super().__init__()
         self._inc = incident
+        self._target = target or {}
 
     def compose(self) -> ComposeResult:
         pal = get_palette(bool(getattr(self.app, "_dark_mode", False)))
@@ -2208,15 +2215,39 @@ class ContainIncidentModal(ModalScreen[dict[str, str] | None]):
                 f"AI Triage: {rc or 'PENDING'} · Recommended: {rec_act or '-'}\n",
                 style=f"bold {pal.ochre}",
             )
+        acfg = self._target.get("actuator_config") if isinstance(self._target.get("actuator_config"), dict) else {}
+        allowed_actions = [str(a) for a in (acfg.get("allowed_actions") or []) if a]
+        if allowed_actions:
+            body.append(
+                f"Opt-in Target Actuator Actions: {', '.join(allowed_actions)}\n",
+                style=f"bold {pal.emerald}",
+            )
         body.append(
-            "\nChoose a low-blast-radius, reversible containment action (reversals logged under F6 Release).\n"
-            "Note: Sandbox/Rollout actions apply to Warden's control plane; use Alert/Escalate for external customer workloads:",
+            "\nChoose a low-blast-radius, reversible containment action (tracked in 6 Actions; undo via F6 Release):",
             style=pal.ink_muted,
         )
         ev = self._inc.get("evidence") or {}
         has_sid = bool(ev.get("session_id"))
+        label_map = {
+            "k8s_isolate_pod": "Isolate Pod (K8s)",
+            "k8s_rollback_deployment": "Rollback Deploy",
+            "app_block_ip": "Block IP (Edge)",
+            "app_block_actor": "Block Actor (Edge)",
+            "webhook_contain": "Signed Webhook",
+            "aws_quarantine_sg": "Quarantine SG (AWS)",
+            "aws_revoke_iam_sessions": "Revoke IAM (AWS)",
+            "aws_lockdown_rds": "Lockdown RDS",
+            "upcloud_pg_lockdown": "Lockdown UpCloud PG",
+            "gcp_sql_lockdown": "Lockdown Cloud SQL",
+            "azure_pg_lockdown": "Lockdown Azure PG",
+        }
         with card:
             yield Static(body)
+            if allowed_actions:
+                with Horizontal(id="contain-customer-buttons"):
+                    for act in allowed_actions[:4]:
+                        if act in label_map:
+                            yield Button(label_map[act], id=f"btn-act-{act}", classes="contain-btn")
             with Horizontal(id="contain-buttons"):
                 yield Button("Alert / Escalate", id="btn-act-quarantine_alert_only", classes="contain-btn")
                 yield Button("Pause Sandbox", id="btn-act-pause_sandbox", classes="contain-btn")
@@ -2268,7 +2299,7 @@ class WardenRemoteTUI(App[None]):
         Binding("3", "tab_advisories", "Advisories", show=False),
         Binding("4", "tab_triage", "Triage", show=False),
         Binding("5", "tab_fixes", "Fixes", show=False),
-        Binding("6", "tab_prs", "Pull requests", show=False),
+        Binding("6", "tab_prs", "Actions", show=False),
         Binding("f1", "help", "Help", priority=True),
         Binding("question_mark", "help", "Help", show=False),
         Binding("f2", "scan_selected", "Scan", priority=True),
@@ -2625,6 +2656,8 @@ class WardenRemoteTUI(App[None]):
         self._fixes_by_finding: dict[str, dict[str, Any]] = {}
         self._fixes_by_repo_adv: dict[tuple[str, str], dict[str, Any]] = {}
         self._prs: list[dict[str, Any]] = []
+        self._action_orders: list[dict[str, Any]] = []
+        self._actions_source_filter: str | None = None  # None=ALL | CONTAINMENT | PRS
         self._advisory_feed: str = ""
 
         # Currently displayed (filtered + sorted) rows per tab
@@ -2741,6 +2774,15 @@ class WardenRemoteTUI(App[None]):
         else:
             triage_chips |= {"chip-approve", "chip-open-pr", "chip-reject"}
 
+        actions_chips = {"chip-detail", "chip-source", "chip-filter", "chip-help", "chip-quit"}
+        act_rec = self._selected_record() if self._active_tab == "prs" else None
+        if act_rec and act_rec.get("_action_kind") == "order":
+            st_u = str(act_rec.get("status") or "").upper()
+            if st_u == "PENDING_APPROVAL":
+                actions_chips.add("chip-approve")
+            if st_u in {"PENDING_APPROVAL", "DISPATCHED", "APPLIED"}:
+                actions_chips.add("chip-inc-release")
+
         visible_by_tab: dict[str, set[str]] = {
             "repos": {"chip-connect", "chip-remove", "chip-scan", "chip-sarif", "chip-privacy", "chip-filter", "chip-help", "chip-quit"},
             "infra": {
@@ -2758,7 +2800,7 @@ class WardenRemoteTUI(App[None]):
             "advisories": {"chip-scan", "chip-detail", "chip-filter", "chip-help", "chip-quit"},
             "triage": triage_chips,
             "fixes": {"chip-detail", "chip-approve", "chip-open-pr", "chip-reject", "chip-filter", "chip-help", "chip-quit"},
-            "prs": {"chip-detail", "chip-filter", "chip-help", "chip-quit"},
+            "prs": actions_chips,
         }
         allowed = visible_by_tab.get(self._active_tab, set())
         for chip in self.query("#action-bar ActionChip"):
@@ -3051,15 +3093,27 @@ class WardenRemoteTUI(App[None]):
 
     async def _load_prs(self) -> None:
         try:
-            data = await asyncio.to_thread(self.api.request, "GET", "/v1/rollout/prs")
-            self._prs = (data.get("pull_requests") or []) if isinstance(data, dict) else []
-        except Exception as exc:
-            self._render_table_error("prs", str(exc))
-            return
+            data = await asyncio.to_thread(self.api.request, "GET", "/v1/actions")
+            if isinstance(data, dict) and ("containment_orders" in data or "pull_requests" in data):
+                self._action_orders = list(data.get("containment_orders") or [])
+                self._prs = list(data.get("pull_requests") or [])
+            else:
+                pr_data = await asyncio.to_thread(self.api.request, "GET", "/v1/rollout/prs")
+                self._action_orders = []
+                self._prs = (pr_data.get("pull_requests") or []) if isinstance(pr_data, dict) else []
+        except Exception:
+            try:
+                pr_data = await asyncio.to_thread(self.api.request, "GET", "/v1/rollout/prs")
+                self._action_orders = []
+                self._prs = (pr_data.get("pull_requests") or []) if isinstance(pr_data, dict) else []
+            except Exception as exc:
+                self._render_table_error("prs", str(exc))
+                return
         self._render_prs_table()
         self._update_nav_tabs()
         self._render_summary_ribbon()
         if self._active_tab == "prs":
+            self._sync_action_bar_for_tab()
             self._render_detail_panes()
 
     def _index_fixes(self, fixes: list[dict[str, Any]]) -> None:
@@ -3653,22 +3707,58 @@ class WardenRemoteTUI(App[None]):
         tbl = self._prepare_table_for_rows("prs")
 
         shown: list[dict[str, Any]] = []
-        for p in self._prs:
-            slug = self._repo_slug_for(p.get("repo_id"))
-            if not self._matches_filter(
-                p.get("pr_number"), slug, p.get("branch_name"), p.get("status"), p.get("pr_url")
-            ):
-                continue
-            shown.append(p)
-            st = str(p.get("status") or "-")
-            st_style = self._pal.emerald if st.lower() in {"open", "merged"} else self._pal.ink_muted
-            tbl.add_row(
-                _cell_text(f"#{p.get('pr_number', '-')}", 8),
-                _cell_text(slug, 24),
-                _cell_text(p.get("branch_name") or "-", 26),
-                _cell_text(st, 10, style=st_style),
-                _cell_text(p.get("pr_url") or "-", 46),
-            )
+        src_filter = self._actions_source_filter
+
+        if src_filter != "PRS":
+            for o in self._action_orders:
+                row_obj = {"_action_kind": "order", **o}
+                target_lbl = str(o.get("target_key") or o.get("target_name") or "-")
+                detail_lbl = str(o.get("reason") or o.get("incident_title") or "-")
+                if not self._matches_filter(
+                    o.get("id"), o.get("tier"), o.get("status"), o.get("action"), target_lbl, detail_lbl
+                ):
+                    continue
+                shown.append(row_obj)
+                st = str(o.get("status") or "-").upper()
+                if st == "PENDING_APPROVAL":
+                    st_txt, st_style = "● Approve?", f"bold {self._pal.ochre}"
+                elif st in {"DISPATCHED", "RELEASE_PENDING"}:
+                    st_txt, st_style = f"◐ {st.replace('_', ' ').title()}", self._pal.ochre
+                elif st == "APPLIED":
+                    st_txt, st_style = "■ Applied", f"bold {self._pal.clay}"
+                elif st in {"RELEASED", "EXPIRED", "CANCELLED"}:
+                    st_txt, st_style = f"✓ {st.title()}", self._pal.emerald
+                else:
+                    st_txt, st_style = f"✗ {st.title()}", self._pal.clay
+                tier_lbl = str(o.get("tier") or "contain").replace("tier1_", "K8s ").replace("tier2_", "").replace("tier3_", "Cloud ").replace("control_plane", "Control")
+                tbl.add_row(
+                    _cell_text(tier_lbl, 12, style=f"bold {self._pal.ink}"),
+                    _cell_text(st_txt, 16, style=st_style),
+                    _cell_text(str(o.get("action") or "-"), 24),
+                    _cell_text(target_lbl, 24),
+                    _cell_text(detail_lbl, 34, style=self._pal.ink_muted),
+                    _cell_text(relative_time(o.get("created_at")), 10, style=self._pal.ink_muted),
+                )
+
+        if src_filter != "CONTAINMENT":
+            for p in self._prs:
+                row_obj = {"_action_kind": "pr", **p}
+                slug = str(p.get("repo_slug") or self._repo_slug_for(p.get("repo_id")))
+                if not self._matches_filter(
+                    p.get("pr_number"), slug, p.get("branch_name"), p.get("status"), p.get("pr_url")
+                ):
+                    continue
+                shown.append(row_obj)
+                st = str(p.get("status") or "-")
+                st_style = self._pal.emerald if st.lower() in {"open", "merged"} else self._pal.ink_muted
+                tbl.add_row(
+                    _cell_text("GitHub PR", 12, style=self._pal.emerald),
+                    _cell_text(st.upper(), 16, style=st_style),
+                    _cell_text(f"PR #{p.get('pr_number', '-')} {p.get('branch_name') or ''}", 24),
+                    _cell_text(slug, 24),
+                    _cell_text(p.get("pr_url") or "-", 34, style=self._pal.ink_muted),
+                    _cell_text(relative_time(p.get("updated_at") or p.get("created_at")), 10, style=self._pal.ink_muted),
+                )
 
         self._restore_selection(
             "prs",
@@ -3705,7 +3795,7 @@ class WardenRemoteTUI(App[None]):
             "advisories": len(self._advisories),
             "triage": triage_badge,
             "fixes": len(self._fixes),
-            "prs": len(self._prs),
+            "prs": len(self._action_orders) + len(self._prs),
         }
         for key, _num, _label in _TAB_META:
             self.query_one(f"#nav-{key}", NavTab).set_state(
@@ -3896,11 +3986,19 @@ class WardenRemoteTUI(App[None]):
             t.append("● ", style=pal.emerald)
             t.append(f"{appr} approved", style=pal.ink_muted)
         else:
+            pend_n = sum(1 for o in self._action_orders if str(o.get("status") or "").upper() == "PENDING_APPROVAL")
+            act_n = sum(1 for o in self._action_orders if str(o.get("status") or "").upper() in {"DISPATCHED", "APPLIED", "RELEASE_PENDING"})
             open_n = sum(1 for p in self._prs if str(p.get("status") or "").lower() == "open")
-            t.append(f"{len(self._prs)} pull requests", style=f"bold {pal.ink}")
+            t.append(f"{len(self._action_orders)} containment order(s)", style=f"bold {pal.ink}")
+            t.append("   ·   ", style=pal.ink_faint)
+            t.append("● ", style=pal.ochre)
+            t.append(f"{pend_n} pending approval", style=f"bold {pal.ochre}" if pend_n else pal.ink_muted)
+            t.append("   ", style=pal.ink_faint)
+            t.append("■ ", style=pal.clay)
+            t.append(f"{act_n} active", style=pal.clay if act_n else pal.ink_muted)
             t.append("   ·   ", style=pal.ink_faint)
             t.append("● ", style=pal.emerald)
-            t.append(f"{open_n} open", style=pal.emerald if open_n else pal.ink_muted)
+            t.append(f"{open_n} open PR(s)", style=pal.emerald if open_n else pal.ink_muted)
 
         if self._filter_query.strip():
             t.append("  ·  ", style=pal.ink_faint)
@@ -3934,13 +4032,18 @@ class WardenRemoteTUI(App[None]):
                 (self._audits_total_count + self._audits_limit - 1) // max(1, self._audits_limit),
             )
             triage_sub = f"{triage_sub} · page {page_no}/{total_pages} ([ / ])"
+        actions_sub = (
+            f"filter: {self._actions_source_filter} (g cycle) · containment orders + GitHub PRs"
+            if self._actions_source_filter
+            else "containment orders (F4 approve · F6 release) + GitHub PRs · g source filter"
+        )
         titles = {
             "repos": ("■ Connected repositories", ws_sub),
-            "infra": ("■ Live infrastructure & runtime shield", "K8s posture · air-gap canary · UpCloud · Tetragon eBPF"),
+            "infra": ("■ Live infrastructure & runtime shield", "K8s posture · opt-in actuators · air-gap canary · cloud · Tetragon eBPF"),
             "advisories": ("■ Global threat advisories", "all severities · GHSA, Malware, OSV + CISA KEV"),
             "triage": ("■ Unified triage (runtime + drift + code)", triage_sub),
             "fixes": ("■ Verified security fixes", "sandbox validated"),
-            "prs": ("■ Auto-PR pull requests", "Auto-PR GitHub App"),
+            "prs": ("■ Outbound actions (Containment + PRs)", actions_sub),
         }
         title, sub = titles[tab]
         if self._filter_query.strip():
@@ -3992,7 +4095,7 @@ class WardenRemoteTUI(App[None]):
         if tab == "fixes":
             tested = sum(1 for r in rows if r.get("validation_status") == "TESTS_PASSED")
             return f"tests passed {tested} of {len(rows)}" if rows else "no fixes yet"
-        return f"{len(rows)} Auto-PR(s)" if rows else "no Auto-PRs yet"
+        return f"{len(self._action_orders)} order(s) · {len(self._prs)} PR(s)" if rows else "no outbound actions yet"
 
     def _selected_record(self) -> dict[str, Any] | None:
         tab = self._active_tab
@@ -4020,7 +4123,7 @@ class WardenRemoteTUI(App[None]):
                 "advisories": ("■ Advisory", "■ Stack impact & advisory details"),
                 "triage": ("■ Triage entry", "■ Stage-1 decision & verified fix"),
                 "fixes": ("■ Fix summary", "■ Verified patch diff"),
-                "prs": ("■ Auto-PR pull request", "■ Linked fix & diff"),
+                "prs": ("■ Outbound action", "■ Execution receipt / linked fix"),
             }
             lt, rt = empty_titles[tab]
             left_card.border_title = lt
@@ -4078,9 +4181,22 @@ class WardenRemoteTUI(App[None]):
         if t.get("manifest_path"):
             _kv_line(lt, "Manifest", str(t["manifest_path"]), pal=pal)
         if t.get("has_sensor_token"):
-            _kv_line(lt, "Connection", "● Outbound agent (X-Warden-Sensor-Token)", pal=pal, value_style=pal.emerald)
+            _kv_line(lt, "Sensor", "● Outbound read-only agent (wsen_)", pal=pal, value_style=pal.emerald)
         elif t.get("has_credentials"):
             _kv_line(lt, "Credentials", "● AES-256-GCM encrypted (tenant AAD)", pal=pal, value_style=pal.emerald)
+        acfg = t.get("actuator_config") if isinstance(t.get("actuator_config"), dict) else {}
+        act_actions = acfg.get("allowed_actions") or []
+        if t.get("has_actuator_token") or t.get("has_actuator_credentials"):
+            hb = relative_time(t.get("actuator_last_seen_at")) if t.get("actuator_last_seen_at") else "ready"
+            _kv_line(
+                lt,
+                "Actuator",
+                f"● Opt-in enabled ({', '.join(str(a) for a in act_actions[:3])}) · {hb}",
+                pal=pal,
+                value_style=f"bold {pal.emerald}",
+            )
+        else:
+            _kv_line(lt, "Actuator", "○ Read-only (opt-in via `warden infra enable-actuator`)", pal=pal, value_style=pal.ink_muted)
         _kv_line(lt, "Last Checked", relative_time(t.get("last_checked_at")), pal=pal)
         if str(t.get("target_kind") or "") in {"k8s_cluster", "pg_posture"} and t.get("has_sensor_token"):
             tkey = str(t.get("target_key") or "")
@@ -4547,10 +4663,43 @@ class WardenRemoteTUI(App[None]):
     ) -> None:
         pal = self._pal
         dark = self._dark_mode
+        if p.get("_action_kind") == "order":
+            oid = str(p.get("id") or "")
+            left_card.border_title = "■ Containment order"
+            left_card.border_subtitle = f"ord_{oid[:8]}"
+            lt = Text()
+            _kv_line(lt, "Action", str(p.get("action") or "-"), pal=pal, value_style=f"bold {pal.ink}")
+            _kv_line(lt, "Tier", str(p.get("tier") or "-"), pal=pal)
+            _kv_line(lt, "Status", str(p.get("status") or "-"), pal=pal, value_style=f"bold {pal.ochre}")
+            _kv_line(lt, "Target", str(p.get("target_key") or p.get("target_name") or "-"), pal=pal)
+            _kv_line(lt, "Requested", str(p.get("requested_by") or "-"), pal=pal)
+            if p.get("approved_by"):
+                _kv_line(lt, "Approved By", str(p["approved_by"]), pal=pal)
+            if p.get("ttl_seconds"):
+                _kv_line(lt, "TTL", f"{p['ttl_seconds']}s (expires {relative_time(p.get('expires_at'))})", pal=pal)
+            if p.get("reason"):
+                lt.append(f"\n\n{p['reason']}", style=pal.ink_muted)
+            st_u = str(p.get("status") or "").upper()
+            if st_u == "PENDING_APPROVAL":
+                lt.append("\n\nPress F4 / a to approve & execute, or F6 / x to cancel.", style=f"bold {pal.ochre}")
+            elif st_u in {"DISPATCHED", "APPLIED"}:
+                lt.append("\n\nPress F6 / x to release & reverse this containment.", style=f"bold {pal.emerald}")
+            left_body.update(lt)
+
+            right_card.border_title = "■ Parameters & execution receipt"
+            right_card.border_subtitle = str(p.get("incident_rule_id") or "")
+            rt = Text()
+            rt.append("Parameters\n", style=f"bold {pal.ink}")
+            rt.append(json.dumps(p.get("params") or {}, indent=2)[:600] + "\n\n", style=pal.ink_muted)
+            rt.append("Execution Receipt\n", style=f"bold {pal.ink}")
+            rt.append(json.dumps(p.get("result") or {}, indent=2)[:800], style=pal.ink_muted)
+            right_body.update(rt)
+            return
+
         left_card.border_title = "■ Auto-PR pull request"
         left_card.border_subtitle = f"PR #{p.get('pr_number', '-')}"
         lt = Text()
-        _kv_line(lt, "Repository", self._repo_slug_for(p.get("repo_id")), pal=pal, value_style=f"bold {pal.ink}")
+        _kv_line(lt, "Repository", str(p.get("repo_slug") or self._repo_slug_for(p.get("repo_id"))), pal=pal, value_style=f"bold {pal.ink}")
         _kv_line(lt, "PR Number", f"#{p.get('pr_number', '-')}", pal=pal, value_style=f"bold {pal.emerald}")
         _kv_line(lt, "Branch", str(p.get("branch_name") or "-"), pal=pal)
         _kv_line(lt, "Status", str(p.get("status") or "-"), pal=pal)
@@ -4611,6 +4760,16 @@ class WardenRemoteTUI(App[None]):
         self.switch_tab("prs")
 
     def action_cycle_triage_source(self) -> None:
+        if self._active_tab == "prs":
+            order_a: tuple[str | None, ...] = (None, "CONTAINMENT", "PRS")
+            idx_a = order_a.index(self._actions_source_filter) if self._actions_source_filter in order_a else 0
+            self._actions_source_filter = order_a[(idx_a + 1) % len(order_a)]
+            self._render_prs_table()
+            self._sync_action_bar_for_tab()
+            self._update_table_chrome()
+            self._render_detail_panes()
+            self._set_toast(f"● Actions filter: {self._actions_source_filter or 'ALL (CONTAINMENT + PRS)'}")
+            return
         if self._active_tab != "triage":
             return
         order: tuple[str | None, ...] = (None, "LIVE", "DRIFT", "CODE")
@@ -4636,7 +4795,7 @@ class WardenRemoteTUI(App[None]):
     def _on_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
         expected_id = _TAB_TABLE_IDS[self._active_tab].lstrip("#")
         if event.data_table.id == expected_id:
-            if self._active_tab == "triage":
+            if self._active_tab in {"triage", "prs"}:
                 self._sync_action_bar_for_tab()
             self._update_table_chrome()
             self._render_detail_panes()
@@ -4802,6 +4961,17 @@ class WardenRemoteTUI(App[None]):
             _kv_line(body, "Kind", format_infra_kind(rec.get("target_kind")), pal=pal)
             _kv_line(body, "Status", format_shield_status(rec.get("status"), on_dark=dark), pal=pal)
             _kv_line(body, "Policy", str(rec.get("containment_mode") or "observe"), pal=pal)
+            act_cfg = rec.get("actuator_config") or {}
+            act_caps = act_cfg.get("allowed_actions") or []
+            if rec.get("has_actuator_token") or rec.get("has_actuator_credentials") or act_caps:
+                act_txt = "ENABLED"
+                if act_caps:
+                    act_txt += f" ({', '.join(str(x) for x in act_caps[:6])})"
+                _kv_line(body, "Actuator", act_txt, pal=pal, value_style=pal.emerald)
+                if rec.get("actuator_last_seen_at"):
+                    _kv_line(body, "Actuator Heartbeat", str(rec["actuator_last_seen_at"]), pal=pal)
+            else:
+                _kv_line(body, "Actuator", "disabled (read-only)", pal=pal, value_style=pal.ink_muted)
             _kv_line(body, "Linked Repo", str(rec.get("repo_slug") or "-"), pal=pal)
             if rec.get("manifest_path"):
                 _kv_line(body, "Manifest", str(rec["manifest_path"]), pal=pal)
@@ -4939,6 +5109,35 @@ class WardenRemoteTUI(App[None]):
             body.append_text(render_unified_diff(rec.get("diff_text"), max_lines=None, light_surface=not dark, dark_tui=dark))
             return "Verified Fix", str(rec.get("id") or ""), body
 
+        if tab == "prs" and rec.get("_action_kind") == "order":
+            st = str(rec.get("status") or "-")
+            st_style = (
+                pal.ochre
+                if st in {"PENDING_APPROVAL", "DISPATCHED", "RELEASE_PENDING"}
+                else (pal.clay if st in {"APPLIED", "FAILED", "REJECTED"} else pal.emerald)
+            )
+            _kv_line(body, "Status", st, pal=pal, value_style=f"bold {st_style}")
+            _kv_line(body, "Tier", str(rec.get("tier") or "-"), pal=pal)
+            _kv_line(body, "Action", str(rec.get("action") or "-"), pal=pal, value_style=f"bold {pal.ink}")
+            _kv_line(body, "Target", str(rec.get("target_name") or rec.get("target_key") or "-"), pal=pal)
+            if rec.get("incident_id"):
+                _kv_line(body, "Incident", str(rec["incident_id"]), pal=pal)
+            _kv_line(body, "Requested By", str(rec.get("requested_by") or "-"), pal=pal)
+            if rec.get("approved_by"):
+                _kv_line(body, "Approved By", str(rec["approved_by"]), pal=pal)
+            if rec.get("ttl_seconds"):
+                _kv_line(body, "TTL", f"{rec['ttl_seconds']}s (expires: {rec.get('expires_at') or '-'})", pal=pal)
+            if rec.get("reason"):
+                body.append("\n\nReason\n", style=f"bold {pal.ink}")
+                body.append(str(rec["reason"]), style=pal.ink)
+            if rec.get("params"):
+                body.append("\n\nParameters\n", style=f"bold {pal.ink}")
+                body.append(json.dumps(rec["params"], indent=2), style=pal.ink_muted)
+            if rec.get("result"):
+                body.append("\n\nExecution / Rollback Receipt\n", style=f"bold {pal.emerald}")
+                body.append(json.dumps(rec["result"], indent=2), style=pal.ink_muted)
+            return f"Containment Order · {rec.get('action') or '-'}", str(rec.get("id") or ""), body
+
         body.append(json.dumps(rec, indent=2), style=pal.ink)
         return f"Detail · {tab.title()}", str(rec.get("id") or rec.get("pr_number") or ""), body
 
@@ -4998,8 +5197,18 @@ class WardenRemoteTUI(App[None]):
 
     def action_approve_selected(self) -> None:
         rec = self._selected_record()
+        if self._active_tab == "prs" and rec and rec.get("_action_kind") == "order" and rec.get("id"):
+            oid = str(rec["id"])
+            if str(rec.get("status") or "").upper() != "PENDING_APPROVAL":
+                self._set_toast(f"Order {oid[:8]} is already {rec.get('status')}.", error=True)
+                return
+            self._set_toast(f"Approving containment order {oid[:8]}…")
+            self.run_worker(self._do_approve_order(oid))
+            return
         if self._active_tab == "triage" and rec and rec.get("_kind") == "incident" and rec.get("id"):
             inc_id = str(rec["id"])
+            tid = str(rec.get("target_id") or "")
+            target_obj = next((t for t in self._infra_targets if str(t.get("id") or "") == tid), None)
 
             def _after_contain(choice: dict[str, str] | None) -> None:
                 if not choice:
@@ -5007,7 +5216,7 @@ class WardenRemoteTUI(App[None]):
                 self._set_toast(f"Applying containment {choice['action']}…")
                 self.run_worker(self._do_contain_incident(inc_id, choice))
 
-            self.push_screen(ContainIncidentModal(rec), _after_contain)
+            self.push_screen(ContainIncidentModal(rec, target=target_obj), _after_contain)
             return
         fx = self._resolve_selected_fix()
         if not fx or not fx.get("id"):
@@ -5030,8 +5239,35 @@ class WardenRemoteTUI(App[None]):
         except Exception as exc:
             self._set_toast(f"✗ Containment failed: {exc}", error=True)
 
+    async def _do_approve_order(self, order_id: str) -> None:
+        try:
+            res = await asyncio.to_thread(
+                self.api.request, "POST", f"/v1/actions/orders/{order_id}/approve"
+            )
+            o = res.get("order") or {}
+            self._set_toast(f"● Approved order {order_id[:8]} -> {o.get('status', 'DISPATCHED')}")
+            self.action_refresh()
+        except Exception as exc:
+            self._set_toast(f"✗ Approve order failed: {exc}", error=True)
+
+    async def _do_release_order(self, order_id: str) -> None:
+        try:
+            res = await asyncio.to_thread(
+                self.api.request, "POST", f"/v1/actions/orders/{order_id}/release", json_body={}
+            )
+            o = res.get("order") or {}
+            self._set_toast(f"✓ Order {order_id[:8]} -> {o.get('status', 'RELEASED')}")
+            self.action_refresh()
+        except Exception as exc:
+            self._set_toast(f"✗ Release order failed: {exc}", error=True)
+
     def action_reject_selected(self) -> None:
         rec = self._selected_record()
+        if self._active_tab == "prs" and rec and rec.get("_action_kind") == "order" and rec.get("id"):
+            oid = str(rec["id"])
+            self._set_toast(f"Releasing / cancelling order {oid[:8]}…")
+            self.run_worker(self._do_release_order(oid))
+            return
         if self._active_tab == "triage" and rec and rec.get("_kind") == "incident" and rec.get("id"):
             inc_id = str(rec["id"])
             self._set_toast(f"Releasing & resolving incident {inc_id[:8]}…")

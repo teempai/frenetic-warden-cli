@@ -1,6 +1,6 @@
 # Frenetic Warden CLI
 
-Thin stateless CLI and interactive 4-tab remote TUI for **Frenetic Warden** (`https://api.freneticsecurity.com`).
+Thin stateless CLI and interactive 6-tab remote TUI for **Frenetic Warden** (`https://api.freneticsecurity.com`).
 
 Zero local daemons, zero local Docker builds, and zero personal access tokens — authentication uses OAuth device login with OS keyring storage, and all code scanning, agentic incident triage, and air-gapped gVisor build/test verification run on the managed EU control plane.
 
@@ -34,7 +34,7 @@ warden login
 # 2. Connect the read-only Frenetic Warden GitHub App to your repositories
 warden connect --app core
 
-# 3. View actionable verified fixes and top risks, or launch the interactive 4-tab TUI
+# 3. View actionable verified fixes and top risks, or launch the interactive 6-tab TUI
 warden summary
 warden tui
 ```
@@ -63,9 +63,9 @@ warden workspace create "My Org" --corpus off
 warden workspace rename "My Org"       # Rename your active workspace
 ```
 
-### Live Infrastructure Shield & Agentic Incident Triage
+### Live Infrastructure Shield, Opt-In Customer Containment & Agentic Triage
 
-Connect read-only outbound agents from [`frenetic-warden-agent`](https://github.com/teempai/frenetic-warden-agent), monitor Kubernetes/cloud/PostgreSQL posture and Tetragon eBPF runtime events, run AI incident triage with cross-signal correlation, and hand off confirmed manifest defects to verified hardening PRs. All newly connected infrastructure targets default to **`observe`** mode.
+Connect read-only outbound agents from [`frenetic-warden-agent`](https://github.com/teempai/frenetic-warden-agent), monitor Kubernetes/cloud/PostgreSQL posture and Tetragon eBPF runtime events, run AI incident triage with cross-signal correlation, opt into 3-tier reversible containment (`observe` → `approve` → `auto_contain`), and manage containment orders + GitHub PRs in **`warden actions`** / TUI **`6 Actions`**. All newly connected infrastructure targets default strictly to **`observe`** mode.
 
 ```bash
 warden infra list                      # List connected K8s, cloud, PG, eBPF & telemetry targets
@@ -73,22 +73,29 @@ warden infra connect-k8s prod-cluster --repo owner/repo --manifest-path k8s/plat
 warden infra connect-pg-agent prod-pg --yaml | kubectl apply -f -
 warden infra connect-upcloud           # Auto-discover UpCloud LBs & PG (also connect-aws|gcp|azure)
 warden infra app-sdk <target-key>      # Print drop-in FastAPI/Express/Go telemetry SDK setup
-warden infra policy <target-key> --mode observe|auto_contain
+warden infra policy <target-key> --mode observe|approve|auto_contain
+warden infra enable-actuator <target-key> --namespaces prod --actions k8s_isolate_pod,k8s_rollback_deployment --yaml | kubectl apply -f -
+warden infra disable-actuator <target-key>
 warden infra probe <target-key>        # Trigger an immediate posture/canary probe
+warden actions                         # List outbound Actions: Containment Orders + Rollout PRs
+warden actions approve <order-id>      # 1-click approve PENDING_APPROVAL containment order
+warden actions release <order-id>      # Reverse active containment order or cancel pending order
 warden incidents                       # List runtime incidents with AI triage badges & severity
-warden incidents show <id>             # Inspect AI triage reasoning, correlated signals & runbook
+warden incidents show <id>             # Inspect AI triage reasoning, correlated signals & orders
 warden incidents triage <id>           # Queue async worker EU-ZDR LLM triage (--sync for fast deterministic check)
-warden incidents contain <id> --action quarantine_alert_only
+warden incidents contain <id> --action k8s_isolate_pod --param namespace=prod --param pod=api-1
 warden incidents release <id>          # Ref-counted release of active containments + resolve/dismiss
 warden incidents remediate <id>        # Closed-loop IaC hardening PR (--force overrides LIVE_DRIFT_ONLY)
 ```
 
 ### Interactive Remote TUI (`warden tui`)
 
-- **`1 Overview`** — Workspace health, Live Shield summary, active PRs, and repository coverage
-- **`2 Infra`** — Live infrastructure targets, connect modal, on-demand probes, and `observe` / `auto_contain` policy toggles
-- **`3 Findings`** — CVEs, Tier-1 SAST/IaC findings, first-party code audits, and verified fixes
-- **`4 Triage`** — Runtime incidents with `AI Triage` reasoning, `raw:` vs. calibrated severity, correlated incidents, `Operator Runbook`, **`F2 Triage`**, and **`F4 Contain`** (`Alert / Escalate`, `Kill Switch`, `Pause Sandbox`, `Revoke Session`)
+- **`1 Repos`** — Connected repositories, sandbox baselines, Auto-PR status, and quick scans
+- **`2 Infra`** — Live infrastructure targets, connect modal, on-demand probes, actuator status, and 3-mode `observe` / `approve` / `auto_contain` policy controls
+- **`3 Advisories`** — Global GHSA/OSV/Malware + CISA KEV threat feed with workspace stack matches
+- **`4 Triage`** — Unified live incidents & code triage with AI reasoning, `raw:` vs. calibrated severity, correlated signals, `Operator Runbook`, **`F2 Triage`**, and **`F4 Contain`** (dynamic customer actuator actions + control-plane levers)
+- **`5 Fixes`** — Verified patches, diffs, sandbox validation checklists, and PR handoff
+- **`6 Actions`** — Unified outbound actions ledger combining **Containment Orders** (`PENDING_APPROVAL`, `DISPATCHED`, `APPLIED`, `RELEASED`) and **GitHub Rollout PRs** with **`g`** source filtering (`ALL` / `CONTAINMENT` / `PRS`), **`F4 Approve`**, and **`F6 Release`**
 
 ## Data Handling & Privacy
 
