@@ -3972,13 +3972,15 @@ class WardenRemoteTUI(App[None]):
             t.append("○ ", style=pal.ink_muted)
             t.append(f"{max(0, len(self._repos) - auto_pr_n)} read-only", style=pal.ink_muted)
         elif tab == "fixes":
-            tested = sum(1 for fx in self._fixes if fx.get("validation_status") == "TESTS_PASSED")
+            verified = sum(
+                1 for fx in self._fixes if fx.get("validation_status") in {"TESTS_PASSED", "STATIC_VERIFIED"}
+            )
             unrev = sum(1 for fx in self._fixes if fx.get("review_status") == "UNREVIEWED")
             appr = sum(1 for fx in self._fixes if fx.get("review_status") == "APPROVED")
             t.append(f"{len(self._fixes)} fixes", style=f"bold {pal.ink}")
             t.append("   ·   ", style=pal.ink_faint)
             t.append("●●●● ", style=pal.emerald)
-            t.append(f"{tested} tested", style=pal.emerald if tested else pal.ink_muted)
+            t.append(f"{verified} verified", style=pal.emerald if verified else pal.ink_muted)
             t.append("   ", style=pal.ink_faint)
             t.append("○ ", style=pal.ochre)
             t.append(f"{unrev} unreviewed", style=pal.ochre if unrev else pal.ink_muted)
@@ -4093,8 +4095,10 @@ class WardenRemoteTUI(App[None]):
                 modes[m] = modes.get(m, 0) + 1
             return "  ·  ".join(f"{k} {v}" for k, v in modes.items()) or "no repositories connected"
         if tab == "fixes":
-            tested = sum(1 for r in rows if r.get("validation_status") == "TESTS_PASSED")
-            return f"tests passed {tested} of {len(rows)}" if rows else "no fixes yet"
+            verified = sum(
+                1 for r in rows if r.get("validation_status") in {"TESTS_PASSED", "STATIC_VERIFIED"}
+            )
+            return f"verified {verified} of {len(rows)}" if rows else "no fixes yet"
         return f"{len(self._action_orders)} order(s) · {len(self._prs)} PR(s)" if rows else "no outbound actions yet"
 
     def _selected_record(self) -> dict[str, Any] | None:

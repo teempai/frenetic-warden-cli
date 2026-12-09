@@ -416,6 +416,11 @@ def format_fix_progress(
         return Text("No auto-fix", style=muted)
 
     st = validation_status.strip().upper()
+    if st == "STATIC_VERIFIED":
+        t = Text()
+        t.append("●●●", style=ok_color)
+        t.append(" Static verified", style=ok_color)
+        return t
     stages = {
         "TESTS_PASSED": (4, "Tested"),
         "BUILD_PASSED": (3, "Built"),
@@ -438,9 +443,20 @@ def format_fix_progress(
 
 
 def format_fix_checklist(validation_status: str | None, *, dark: bool = False) -> Text:
-    """Render the horizontal 4-stage check bar shown inside the Verified Fix pane."""
+    """Render the horizontal check bar shown inside the Verified Fix pane."""
     pal = get_palette(dark)
     st = (validation_status or "PENDING").strip().upper()
+    out = Text()
+    if st == "FAILED":
+        out.append("✗ Verification failed", style=f"bold {pal.clay}")
+        return out
+    if st == "STATIC_VERIFIED":
+        for idx, label in enumerate(("Diff applies", "Syntax/Schema", "Scanner re-scan clean")):
+            if idx > 0:
+                out.append("  ")
+            out.append("✓ ", style=f"bold {pal.emerald}")
+            out.append(label, style=pal.ink)
+        return out
     rank_map = {
         "PENDING": 0,
         "DIFF_APPLIES": 1,
@@ -454,10 +470,6 @@ def format_fix_checklist(validation_status: str | None, *, dark: bool = False) -
         (3, "Build"),
         (4, "Tests passed"),
     ]
-    out = Text()
-    if st == "FAILED":
-        out.append("✗ Verification failed", style=f"bold {pal.clay}")
-        return out
     rank = rank_map.get(st, 0)
     for idx, (req, label) in enumerate(checks):
         if idx > 0:
@@ -470,6 +482,8 @@ def format_fix_checklist(validation_status: str | None, *, dark: bool = False) -
             out.append(label, style=pal.ink_muted)
     if st == "PENDING":
         out.append("  (manual verification required)", style=f"bold {pal.ochre}")
+    elif st == "LOCKFILE_VERIFIED":
+        out.append("  (verify build in repo CI)", style=pal.ink_muted)
     return out
 
 

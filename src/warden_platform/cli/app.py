@@ -818,7 +818,7 @@ def _render_summary(*, repo: str | None, api_url: str | None) -> None:
     ready_fixes = [
         fx for fx in fixes
         if str(fx.get("validation_status") or "").upper() in {
-            "TESTS_PASSED", "BUILD_PASSED", "LOCKFILE_VERIFIED", "DIFF_APPLIES"
+            "TESTS_PASSED", "BUILD_PASSED", "STATIC_VERIFIED", "LOCKFILE_VERIFIED", "DIFF_APPLIES"
         }
     ]
     manual_fixes = [
