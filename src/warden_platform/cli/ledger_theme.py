@@ -251,6 +251,18 @@ def format_incident_kind(kind: str | None) -> Text:
     return Text(" INCIDENT ", style=f"bold #FFFFFF on {OCHRE}")
 
 
+def format_incident_scope(scope: str | None, *, on_dark: bool = False) -> Text:
+    s = (scope or "").strip().lower()
+    muted = INV_MUTED if on_dark else INK_MUTED
+    if s == "customer_product":
+        return Text("PRODUCT", style=f"bold {CLAY}")
+    if s == "customer_infra":
+        return Text("INFRA", style=f"bold {OCHRE_DARK if on_dark else OCHRE}")
+    if s == "warden_control_plane":
+        return Text("WARDEN CP", style=muted)
+    return Text("-", style=muted)
+
+
 def format_incident_state(status: str | None, *, on_dark: bool = False) -> Text:
     st = (status or "ACTIVE").strip().upper()
     ok_color = EMERALD_DARK if on_dark else EMERALD

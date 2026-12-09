@@ -42,6 +42,7 @@ from warden_platform.cli.ledger_theme import (
     format_fix_checklist,
     format_fix_progress,
     format_incident_kind,
+    format_incident_scope,
     format_incident_state,
     format_incident_triage_status,
     format_infra_kind,
@@ -4002,6 +4003,8 @@ class WardenRemoteTUI(App[None]):
         left_card.border_subtitle = f"{inc.get('rule_id') or 'incident'} · {short_id}"
         lt = Text()
         _kv_line(lt, "State", format_incident_state(inc.get("status"), on_dark=dark), pal=pal)
+        if inc.get("scope"):
+            _kv_line(lt, "Scope", format_incident_scope(inc.get("scope"), on_dark=dark), pal=pal)
         _kv_line(lt, "Kind", format_incident_kind(inc.get("incident_kind")), pal=pal)
         sev_txt = format_severity_chip(inc.get("severity"), on_dark=dark)
         raw_sev = str(inc.get("raw_severity") or "").strip().upper()
@@ -4699,6 +4702,8 @@ class WardenRemoteTUI(App[None]):
         if tab == "triage" and rec.get("_kind") == "incident":
             _kv_line(body, "State", format_incident_state(rec.get("status"), on_dark=dark), pal=pal)
             _kv_line(body, "Kind", format_incident_kind(rec.get("incident_kind")), pal=pal)
+            if rec.get("scope"):
+                _kv_line(body, "Scope", format_incident_scope(rec.get("scope"), on_dark=dark), pal=pal)
             sev_txt = format_severity_chip(rec.get("severity"), on_dark=dark)
             if rec.get("raw_severity") and rec.get("raw_severity") != rec.get("severity"):
                 sev_txt = sev_txt + Text(f"  (raw: {rec['raw_severity']})", style=pal.ink_muted)

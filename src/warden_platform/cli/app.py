@@ -25,6 +25,7 @@ from warden_platform.cli.ledger_theme import (
     format_fix_checklist,
     format_fix_progress,
     format_incident_kind,
+    format_incident_scope,
     format_incident_state,
     format_incident_triage_status,
     format_infra_kind,
@@ -2581,6 +2582,7 @@ def _render_incidents(
     *,
     status_filter: str | None,
     kind: str | None,
+    scope: str | None,
     severity: str | None,
     limit: int,
     api_url: str | None,
@@ -2591,6 +2593,8 @@ def _render_incidents(
         params["status"] = status_filter.strip().upper()
     if kind:
         params["kind"] = kind.strip().lower()
+    if scope:
+        params["scope"] = scope.strip().lower()
     if severity:
         params["severity"] = severity.strip().upper()
     try:
@@ -2606,6 +2610,7 @@ def _render_incidents(
     table = ledger_table("Runtime & Infrastructure Incidents", caption=caption)
     table.add_column("ID", no_wrap=True)
     table.add_column("STATE", no_wrap=True)
+    table.add_column("SCOPE", no_wrap=True)
     table.add_column("KIND", no_wrap=True)
     table.add_column("SEV", no_wrap=True)
     table.add_column("TRIAGE", no_wrap=True)
@@ -2617,6 +2622,7 @@ def _render_incidents(
         table.add_row(
             str(inc.get("id") or "")[:10],
             format_incident_state(inc.get("status"), on_dark=True),
+            format_incident_scope(inc.get("scope"), on_dark=True),
             format_incident_kind(inc.get("incident_kind")),
             format_severity_compact(inc.get("severity")),
             format_incident_triage_status(
@@ -2635,6 +2641,9 @@ def cmd_incidents_default(
     ctx: typer.Context,
     status_filter: str | None = typer.Option(None, "--status", help="ACTIVE | CONTAINED | RESOLVED | DISMISSED"),
     kind: str | None = typer.Option(None, "--kind", help="drift | canary | app_anomaly | ebpf_runtime"),
+    scope: str | None = typer.Option(
+        None, "--scope", help="customer_product | customer_infra | warden_control_plane"
+    ),
     severity: str | None = typer.Option(None, "--severity", help="CRITICAL | HIGH | MEDIUM | LOW"),
     limit: int = typer.Option(50, "--limit", min=1, max=250),
     api_url: str | None = typer.Option(None, "--api-url"),
@@ -2642,7 +2651,12 @@ def cmd_incidents_default(
     """List live runtime security incidents, canary breaches, and infrastructure drift."""
     if ctx.invoked_subcommand is None:
         _render_incidents(
-            status_filter=status_filter, kind=kind, severity=severity, limit=limit, api_url=api_url
+            status_filter=status_filter,
+            kind=kind,
+            scope=scope,
+            severity=severity,
+            limit=limit,
+            api_url=api_url,
         )
 
 
@@ -2650,13 +2664,21 @@ def cmd_incidents_default(
 def cmd_incidents_list(
     status_filter: str | None = typer.Option(None, "--status", help="ACTIVE | CONTAINED | RESOLVED | DISMISSED"),
     kind: str | None = typer.Option(None, "--kind", help="drift | canary | app_anomaly | ebpf_runtime"),
+    scope: str | None = typer.Option(
+        None, "--scope", help="customer_product | customer_infra | warden_control_plane"
+    ),
     severity: str | None = typer.Option(None, "--severity", help="CRITICAL | HIGH | MEDIUM | LOW"),
     limit: int = typer.Option(50, "--limit", min=1, max=250),
     api_url: str | None = typer.Option(None, "--api-url"),
 ) -> None:
     """List live runtime security incidents, canary breaches, and infrastructure drift."""
     _render_incidents(
-        status_filter=status_filter, kind=kind, severity=severity, limit=limit, api_url=api_url
+        status_filter=status_filter,
+        kind=kind,
+        scope=scope,
+        severity=severity,
+        limit=limit,
+        api_url=api_url,
     )
 
 
@@ -2703,7 +2725,8 @@ def cmd_incidents_show(
     console.print(
         ledger_panel(
             f"[bold]{inc['title']}[/bold]\n"
-            f"State: {inc['status']} | Kind: {inc['incident_kind']} | Severity: {sev_display} | Rule: {inc['rule_id']}\n"
+            f"State: {inc['status']} | Kind: {inc['incident_kind']} | Severity: {sev_display}\n"
+            f"Scope: {inc.get('scope') or '-'} | Rule: {inc['rule_id']}\n"
             f"{triage_block}"
             f"Linked Fix: {inc.get('linked_fix_id') or '-'}\n\n"
             f"{inc.get('summary') or ''}\n"
