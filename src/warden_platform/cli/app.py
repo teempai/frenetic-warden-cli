@@ -61,6 +61,10 @@ advisories_app = typer.Typer(
     help="Stream live global threat advisories (GHSA/Malware/OSV + CISA KEV) and check stack matches.",
     invoke_without_command=True,
 )
+supply_chain_app = typer.Typer(
+    help="Inspect and run OSS Supply-Chain Version Guard audits on dependency upgrades.",
+    invoke_without_command=True,
+)
 audits_app = typer.Typer(help="Inspect CVE and Day-1 Tier-1 proactive audit findings.")
 triage_app = typer.Typer(
     help="Observe everything entering, running in, and decided by the triage pipeline.",
@@ -90,6 +94,7 @@ app.add_typer(repos_app, name="repos")
 app.add_typer(infra_app, name="infra")
 app.add_typer(incidents_app, name="incidents")
 app.add_typer(advisories_app, name="advisories")
+app.add_typer(supply_chain_app, name="supply-chain")
 app.add_typer(audits_app, name="audits")
 app.add_typer(triage_app, name="triage")
 app.add_typer(fixes_app, name="fixes")
@@ -3190,6 +3195,217 @@ def cmd_incidents_remediate(
         f"[{EMERALD_DARK}]● Queued closed-loop hardening remediation[/{EMERALD_DARK}] "
         f"on {res.get('repo_slug')} ({res.get('manifest_path') or 'auto-detected'}) — "
         f"job {res.get('job_id')}."
+    )
+
+
+def _format_supply_chain_verdict(verdict: str | None) -> str:
+    val = str(verdict or "PENDING").strip().upper()
+    if val == "MALICIOUS":
+        return f"[bold {CLAY}]■ MALICIOUS[/bold {CLAY}]"
+    if val == "SUSPICIOUS":
+        return f"[bold {OCHRE_DARK}]▲ SUSPICIOUS[/bold {OCHRE_DARK}]"
+    if val == "CLEAN":
+        return f"[{EMERALD_DARK}]✓ CLEAN[/{EMERALD_DARK}]"
+    return f"[{INK_MUTED}]○ {val}[/{INK_MUTED}]"
+
+
+def _render_supply_chain_verdicts(
+    *,
+    show_all: bool,
+    ecosystem: str | None,
+    verdict: str | None,
+    q: str | None,
+    limit: int,
+    api_url: str | None,
+) -> None:
+    client = _get_client(api_url)
+    params: dict[str, str] = {
+        "tracked_only": "false" if show_all else "true",
+        "limit": str(limit),
+    }
+    if ecosystem:
+        params["ecosystem"] = ecosystem.strip().lower()
+    if verdict:
+        params["verdict"] = verdict.strip().upper()
+    if q:
+        params["q"] = q.strip()
+    try:
+        data = client.request("GET", "/v1/supply-chain/verdicts", params=params)
+    except WardenAPIError as exc:
+        _fail(exc)
+
+    rows = data.get("verdicts") or []
+    scope_lbl = "all global packages" if show_all else "packages tracked in this workspace"
+    table = ledger_table(
+        "Supply-Chain Version Guard Verdicts",
+        caption=f"{len(rows)} verdict(s) · scope: {scope_lbl}",
+    )
+    table.add_column("VERDICT", no_wrap=True)
+    table.add_column("RISK", justify="right", no_wrap=True)
+    table.add_column("PACKAGE", ratio=2, min_width=20)
+    table.add_column("CHECKS", no_wrap=True)
+    table.add_column("SUMMARY", ratio=3, min_width=20)
+    table.add_column("WHEN", no_wrap=True)
+
+    for v in rows:
+        analyzers = ["diff"]
+        if v.get("used_fast_llm"):
+            analyzers.append("fast")
+        if v.get("used_deep_llm"):
+            analyzers.append("deep")
+        if v.get("detonated"):
+            analyzers.append("det")
+        prev_v = str(v.get("previous_version") or "").strip()
+        ver_str = str(v.get("version") or "-")
+        trans = f"{prev_v}->{ver_str}" if prev_v else ver_str
+        eco_pkg = f"{v.get('ecosystem') or '-'}:{v.get('package_name') or '-'} ({trans})"
+        table.add_row(
+            _format_supply_chain_verdict(v.get("verdict")),
+            str(int(v.get("risk_score") or 0)),
+            eco_pkg,
+            "+".join(analyzers),
+            str(v.get("summary") or "-")[:90],
+            relative_time(v.get("analyzed_at")),
+        )
+    console.print(table)
+
+
+@supply_chain_app.callback()
+def cmd_supply_chain_default(
+    ctx: typer.Context,
+    show_all: bool = typer.Option(
+        False, "--all", help="Show global Supply-Chain Guard verdicts across all public OSS packages."
+    ),
+    ecosystem: str | None = typer.Option(None, "--ecosystem", help="npm | pypi | cargo | go | maven"),
+    verdict: str | None = typer.Option(None, "--verdict", help="CLEAN | SUSPICIOUS | MALICIOUS"),
+    q: str | None = typer.Option(None, "--q", help="Filter by package name, version, or summary."),
+    limit: int = typer.Option(50, "--limit", min=1, max=250),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """List Supply-Chain Version Guard release-diff verdicts."""
+    if ctx.invoked_subcommand is None:
+        _render_supply_chain_verdicts(
+            show_all=show_all,
+            ecosystem=ecosystem,
+            verdict=verdict,
+            q=q,
+            limit=limit,
+            api_url=api_url,
+        )
+
+
+@supply_chain_app.command("list")
+def cmd_supply_chain_list(
+    show_all: bool = typer.Option(
+        False, "--all", help="Show global Supply-Chain Guard verdicts across all public OSS packages."
+    ),
+    ecosystem: str | None = typer.Option(None, "--ecosystem", help="npm | pypi | cargo | go | maven"),
+    verdict: str | None = typer.Option(None, "--verdict", help="CLEAN | SUSPICIOUS | MALICIOUS"),
+    q: str | None = typer.Option(None, "--q", help="Filter by package name, version, or summary."),
+    limit: int = typer.Option(50, "--limit", min=1, max=250),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """List Supply-Chain Version Guard release-diff verdicts."""
+    _render_supply_chain_verdicts(
+        show_all=show_all,
+        ecosystem=ecosystem,
+        verdict=verdict,
+        q=q,
+        limit=limit,
+        api_url=api_url,
+    )
+
+
+@supply_chain_app.command("check")
+def cmd_supply_chain_check(
+    ecosystem: str = typer.Argument(..., help="npm | pypi | cargo | go | maven"),
+    package_name: str = typer.Argument(..., help="Public OSS package name."),
+    version: str = typer.Argument(..., help="Target package version to audit."),
+    prev: str = typer.Option("", "--prev", help="Optional previous baseline version to diff against."),
+    force: bool = typer.Option(False, "--force", help="Re-run audit even if a cached verdict exists."),
+    wait: int = typer.Option(45, "--wait", min=0, max=90, help="Seconds to wait for worker analysis."),
+    api_url: str | None = typer.Option(None, "--api-url"),
+) -> None:
+    """Audit a specific OSS package release diff (static + structural + AI diff review + detonation)."""
+    eco = ecosystem.strip().lower()
+    if eco not in {"npm", "pypi", "cargo", "go", "maven"}:
+        _fail(ValueError("Ecosystem must be one of: npm, pypi, cargo, go, maven."))
+    client = _get_client(api_url)
+    try:
+        res = client.request(
+            "POST",
+            "/v1/supply-chain/check",
+            json_body={
+                "ecosystem": eco,
+                "package_name": package_name.strip(),
+                "version": version.strip(),
+                "previous_version": prev.strip(),
+                "force": force,
+                "wait_seconds": wait,
+            },
+            timeout=float(max(30, wait + 20)),
+        )
+    except WardenAPIError as exc:
+        _fail(exc)
+
+    v = res.get("verdict")
+    if not isinstance(v, dict):
+        console.print(
+            f"[{EMERALD_DARK}]● Supply-chain audit queued[/{EMERALD_DARK}] "
+            f"for {eco}:{package_name}@{version} (job {res.get('job_id') or '-'}). "
+            "Re-run `warden supply-chain list --all` shortly."
+        )
+        return
+
+    analyzers = ["static+structural"]
+    if v.get("used_fast_llm"):
+        analyzers.append("fast-llm")
+    if v.get("used_deep_llm"):
+        analyzers.append("deep-llm")
+    if v.get("detonated"):
+        analyzers.append("airgapped-detonation")
+
+    prev_v = str(v.get("previous_version") or "").strip()
+    trans = f"{prev_v} -> {v.get('version')}" if prev_v else str(v.get("version"))
+    lines = [
+        f"Verdict: {_format_supply_chain_verdict(v.get('verdict'))}  "
+        f"(Risk: [bold]{int(v.get('risk_score') or 0)}/100[/bold] · "
+        f"Confidence: {v.get('confidence') or '-'} · Source: {res.get('status', '-')})",
+        f"Package: [bold]{v.get('ecosystem')}:{v.get('package_name')}[/bold]  ({trans})",
+        f"Analyzers: {', '.join(analyzers)}",
+    ]
+    if v.get("advisory_external_id"):
+        lines.append(f"Advisory ID: [bold {CLAY}]{v['advisory_external_id']}[/bold {CLAY}]")
+    if v.get("summary"):
+        lines.append(f"\n[bold]Summary:[/bold]\n{v['summary']}")
+    if v.get("reasoning"):
+        lines.append(f"\n[bold]Forensic Reasoning:[/bold]\n{str(v['reasoning'])[:1400]}")
+
+    sigs = list(v.get("structural_signals") or []) + list(v.get("static_signals") or [])
+    if sigs:
+        sig_lines = "\n".join(
+            f"  • [{s.get('severity', 'HIGH')}] `{s.get('rule_id', '')}` "
+            f"({s.get('file_path', '')}:{s.get('line_number', 0)}): {s.get('title', '')}"
+            for s in sigs[:10]
+        )
+        lines.append(f"\n[bold]Deterministic Signals ({len(sigs)}):[/bold]\n{sig_lines}")
+
+    det = v.get("detonation") or {}
+    if det.get("executed"):
+        lines.append(
+            f"\n[bold]Air-Gapped Sandbox Detonation:[/bold] "
+            f"canary_reads={len(det.get('canary_secret_reads') or [])} · "
+            f"network_attempts={len(det.get('network_attempts') or [])} · "
+            f"process_execs={len(det.get('process_execs') or [])} · "
+            f"duration={det.get('duration_ms', 0)}ms"
+        )
+
+    console.print(
+        ledger_panel(
+            "\n".join(lines),
+            title="Supply-Chain Version Guard",
+            subtitle=f"{v.get('ecosystem')}:{v.get('package_name')}@{v.get('version')}",
+        )
     )
 
 

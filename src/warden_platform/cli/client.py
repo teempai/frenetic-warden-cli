@@ -124,6 +124,7 @@ class WardenAPIClient:
         json_body: dict[str, Any] | None = None,
         params: dict[str, Any] | None = None,
         require_auth: bool = True,
+        timeout: float = 30.0,
     ) -> dict[str, Any]:
         headers = {"Accept": "application/json", "User-Agent": "frenetic-warden-cli"}
         if require_auth:
@@ -134,7 +135,7 @@ class WardenAPIClient:
 
         url = f"{self.api_url}{path}"
         owns = self._http is None
-        client = self._http or httpx.Client(timeout=30.0)
+        client = self._http or httpx.Client(timeout=timeout)
         try:
             resp = client.request(method, url, headers=headers, json=json_body, params=params)
         finally:

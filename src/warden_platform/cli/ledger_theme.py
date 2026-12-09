@@ -182,6 +182,7 @@ _JOB_STAGE_LABELS = {
     "BASELINE_CHECK": "Baseline",
     "ROLLOUT_PR": "Auto-PR",
     "CORPUS_EMIT": "Corpus",
+    "PR_SUPPLY_CHAIN_GUARD": "Supply-chain guard",
 }
 
 _TRACK_LABELS = {
@@ -378,6 +379,8 @@ def format_advisory_source(
     t = Text()
     if is_malware or src == "ghsa_malware":
         t.append(" MALWARE ", style=f"bold #FFFFFF on {CLAY}")
+    elif src == "warden_supply_chain":
+        t.append(" SUPPLY-CHAIN ", style=f"bold #FFFFFF on {OCHRE}")
     elif src == "ghsa":
         t.append("GHSA", style=DARK_INK if on_dark else INK)
     elif src == "osv":
