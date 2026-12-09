@@ -8,14 +8,36 @@ design (`#FAF9F6` mineral paper, `#FFFFFF` bordered panels, `#131715` obsidian b
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
 from rich import box
+from rich.markup import escape as rich_escape
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
+
+_ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_ANSI_CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+
+
+def strip_terminal_escapes(value: str | None) -> str:
+    """Remove ANSI/OSC terminal escape sequences and dangerous control chars from untrusted text."""
+    if not value:
+        return ""
+    cleaned = _ANSI_OSC_RE.sub("", str(value))
+    cleaned = _ANSI_CSI_RE.sub("", cleaned)
+    cleaned = cleaned.replace("\x1b", "")
+    cleaned = _CTRL_CHARS_RE.sub("", cleaned)
+    return cleaned
+
+
+def sanitize_terminal_text(value: str | None) -> str:
+    """Strip terminal escape sequences AND escape Rich markup brackets on untrusted remote text."""
+    return rich_escape(strip_terminal_escapes(value))
 
 # Mineral Editorial v2.0 — B · Ledger palette
 CANVAS = "#FAF9F6"
@@ -659,7 +681,7 @@ def render_unified_diff(
         text.append("No patch diff available yet.", style=pal.ink_muted)
         return text
 
-    lines = diff_text.splitlines()
+    lines = strip_terminal_escapes(diff_text).splitlines()
     shown = lines if max_lines is None else lines[:max_lines]
     for i, line in enumerate(shown):
         if i > 0:

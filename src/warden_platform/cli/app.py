@@ -11,6 +11,7 @@ import sys
 import time
 import webbrowser
 from pathlib import Path
+from urllib.parse import urlparse
 
 import typer
 from rich.console import Console
@@ -42,13 +43,23 @@ from warden_platform.cli.ledger_theme import (
     ledger_table,
     relative_time,
     render_unified_diff,
+    sanitize_terminal_text,
 )
 
 app = typer.Typer(
     name="warden",
     help="Frenetic Warden Cloud CLI — EU-sovereign autonomous Git repository & live infrastructure security.",
     no_args_is_help=True,
+    pretty_exceptions_show_locals=False,
 )
+
+
+def _open_safe_browser_url(url: str) -> bool:
+    """Open `url` in the system browser ONLY when it uses https:// (prevents file:/// or custom-scheme execution)."""
+    parsed = urlparse((url or "").strip())
+    if parsed.scheme.lower() != "https" or not parsed.netloc:
+        return False
+    return bool(webbrowser.open(url))
 repos_app = typer.Typer(help="Manage connected GitHub repositories.")
 infra_app = typer.Typer(
     help="Manage Live Infrastructure Shield targets (K8s, UpCloud, GitHub App, Telemetry, Tetragon eBPF)."
@@ -274,7 +285,7 @@ def cmd_login(
         )
     )
     if not no_browser:
-        webbrowser.open(url)
+        _open_safe_browser_url(url)
 
     deadline = time.monotonic() + poll_timeout
     while time.monotonic() < deadline:
@@ -351,7 +362,7 @@ def cmd_link_identity(
         url = started["authorization_url"]
         console.print(f"Open {url}", markup=False)
         if not no_browser:
-            webbrowser.open(url)
+            _open_safe_browser_url(url)
         code = typer.prompt("Paste the one-time linking code from your browser", hide_input=True)
         client.request("POST", "/v1/auth/link", json_body={
             "provider": provider, "code": code, "state": started["state"],
@@ -367,11 +378,21 @@ def cmd_logout(
 ) -> None:
     """Revoke the current CLI session token and remove it locally."""
     client = _get_client(api_url)
+    server_revoked = True
+    revoke_error = ""
     try:
         client.request("POST", "/v1/auth/logout")
-    except WardenAPIError:
-        pass
+    except WardenAPIError as exc:
+        if exc.status_code != 401:
+            server_revoked = False
+            revoke_error = str(exc)
     client.token_store.clear_token(api_url=client.api_url)
+    if not server_revoked:
+        console.print(
+            f"[bold {CLAY}]Warning:[/bold {CLAY}] Cleared local token, but server session revocation failed: "
+            f"{sanitize_terminal_text(revoke_error)}"
+        )
+        raise typer.Exit(code=1)
     console.print(f"[{EMERALD_DARK}]Logged out and cleared local session token.[/{EMERALD_DARK}]")
 
 
@@ -797,7 +818,7 @@ def cmd_connect(
         )
     )
     if not no_browser:
-        webbrowser.open(url)
+        _open_safe_browser_url(url)
 
 
 def _render_summary(*, repo: str | None, api_url: str | None) -> None:
@@ -1477,7 +1498,8 @@ def cmd_audits_sarif(
         output.write_text(rendered, encoding="utf-8")
         console.print(f"[green]Wrote SARIF 2.1.0 report to {output}[/green]")
     else:
-        console.print(rendered)
+        sys.stdout.write(rendered + "\n")
+        sys.stdout.flush()
 
 
 # ----------------------------------------------------------------------
@@ -1488,12 +1510,21 @@ def cmd_audits_sarif(
 @fixes_app.command("list")
 def cmd_fixes_list(
     repo: str | None = typer.Option(None, "--repo"),
+    status: str | None = typer.Option(
+        None, "--status", help="Filter by resolution status (`OPEN`, `PR_OPEN`, `MERGED`, `CLOSED`)."
+    ),
+    limit: int = typer.Option(100, "--limit", min=1, max=500, help="Maximum fixes per page."),
+    offset: int = typer.Option(0, "--offset", min=0, help="Pagination offset."),
     api_url: str | None = typer.Option(None, "--api-url"),
 ) -> None:
     """List verified security fixes and their sandbox validation & review states."""
     client = _get_client(api_url)
     try:
-        params = {"repo_id": client.resolve_repo_id(repo)} if repo else None
+        params: dict[str, object] = {"limit": limit, "offset": offset}
+        if repo:
+            params["repo_id"] = client.resolve_repo_id(repo)
+        if status:
+            params["resolution_status"] = status.strip().upper()
         data = client.request("GET", "/v1/fixes", params=params)
     except WardenAPIError as exc:
         _fail(exc)
@@ -1507,14 +1538,20 @@ def cmd_fixes_list(
     table.add_column("TITLE")
     for fx in data.get("fixes") or []:
         table.add_row(
-            fx["id"][:12],
+            sanitize_terminal_text(str(fx["id"])[:12]),
             format_severity_compact(fx["severity"]),
             format_fix_progress(fx["validation_status"], on_dark=True),
             format_review_status(fx["review_status"], on_dark=True),
-            fx["resolution_status"],
-            fx["title"][:55],
+            sanitize_terminal_text(str(fx["resolution_status"])),
+            sanitize_terminal_text(str(fx["title"])[:55]),
         )
     console.print(table)
+    if data.get("truncated"):
+        shown = offset + len(data.get("fixes") or [])
+        total = data.get("total_count", shown)
+        console.print(
+            f"[{INK_MUTED}]Showing {shown}/{total} fixes. Use `--offset {shown}` or `--status OPEN` to view more.[/{INK_MUTED}]"
+        )
 
 
 @fixes_app.command("show")
@@ -2925,48 +2962,50 @@ def cmd_incidents_show(
     actions = inc.get("containment_actions") or []
     actions_str = (
         "\n".join(
-            f"  • [{a.get('status')}] {a.get('action')} ({'auto' if a.get('auto') else a.get('actor', 'op')}): {a.get('detail', '')}"
+            f"  • [{sanitize_terminal_text(str(a.get('status')))}] "
+            f"{sanitize_terminal_text(str(a.get('action')))} "
+            f"({'auto' if a.get('auto') else sanitize_terminal_text(str(a.get('actor', 'op')))}): "
+            f"{sanitize_terminal_text(str(a.get('detail', '')))}"
             for a in actions
         )
         or "  (none)"
     )
-    raw_sev = str(inc.get("raw_severity") or inc.get("severity") or "")
-    sev_display = (
-        f"{inc['severity']} (raw: {raw_sev})"
-        if raw_sev and raw_sev != inc["severity"]
-        else str(inc["severity"])
-    )
+    raw_sev = sanitize_terminal_text(str(inc.get("raw_severity") or inc.get("severity") or ""))
+    inc_sev = sanitize_terminal_text(str(inc["severity"]))
+    sev_display = f"{inc_sev} (raw: {raw_sev})" if raw_sev and raw_sev != inc_sev else inc_sev
     triage_block = (
-        f"AI Triage: {inc.get('triage_status') or 'PENDING'} | "
-        f"Root Cause: {inc.get('root_cause_class') or '-'} | "
-        f"Confidence: {inc.get('triage_confidence') or '-'} | "
-        f"Recommended: {inc.get('recommended_action') or '-'}\n"
+        f"AI Triage: {sanitize_terminal_text(str(inc.get('triage_status') or 'PENDING'))} | "
+        f"Root Cause: {sanitize_terminal_text(str(inc.get('root_cause_class') or '-'))} | "
+        f"Confidence: {sanitize_terminal_text(str(inc.get('triage_confidence') or '-'))} | "
+        f"Recommended: {sanitize_terminal_text(str(inc.get('recommended_action') or '-'))}\n"
     )
     corr_ids = inc.get("correlated_incident_ids") or []
     if corr_ids:
-        triage_block += f"Correlated Incidents: {', '.join(str(x)[:10] for x in corr_ids[:8])}\n"
+        triage_block += f"Correlated Incidents: {', '.join(sanitize_terminal_text(str(x)[:10]) for x in corr_ids[:8])}\n"
     triage_detail = ""
     if inc.get("triage_reasoning"):
-        triage_detail += f"\n[bold]AI Triage Reasoning:[/bold]\n{inc['triage_reasoning']}\n"
+        triage_detail += f"\n[bold]AI Triage Reasoning:[/bold]\n{sanitize_terminal_text(str(inc['triage_reasoning']))}\n"
     if inc.get("operator_runbook"):
-        triage_detail += f"\n[bold]Operator Runbook:[/bold]\n{inc['operator_runbook']}\n"
+        triage_detail += f"\n[bold]Operator Runbook:[/bold]\n{sanitize_terminal_text(str(inc['operator_runbook']))}\n"
     if orders:
         ord_lines = "\n".join(
-            f"  • [{o.get('status')}] {o.get('action')} ({o.get('tier')}) id={str(o.get('id', ''))[:8]}"
+            f"  • [{sanitize_terminal_text(str(o.get('status')))}] "
+            f"{sanitize_terminal_text(str(o.get('action')))} "
+            f"({sanitize_terminal_text(str(o.get('tier')))}) id={sanitize_terminal_text(str(o.get('id', ''))[:8])}"
             for o in orders[:8]
         )
         triage_detail += f"\n[bold]Containment Orders (`warden actions`):[/bold]\n{ord_lines}\n"
     console.print(
         ledger_panel(
-            f"[bold]{inc['title']}[/bold]\n"
-            f"State: {inc['status']} | Kind: {inc['incident_kind']} | Severity: {sev_display}\n"
-            f"Scope: {inc.get('scope') or '-'} | Rule: {inc['rule_id']}\n"
+            f"[bold]{sanitize_terminal_text(str(inc['title']))}[/bold]\n"
+            f"State: {sanitize_terminal_text(str(inc['status']))} | Kind: {sanitize_terminal_text(str(inc['incident_kind']))} | Severity: {sev_display}\n"
+            f"Scope: {sanitize_terminal_text(str(inc.get('scope') or '-'))} | Rule: {sanitize_terminal_text(str(inc['rule_id']))}\n"
             f"{triage_block}"
-            f"Linked Fix: {inc.get('linked_fix_id') or '-'}\n\n"
-            f"{inc.get('summary') or ''}\n"
+            f"Linked Fix: {sanitize_terminal_text(str(inc.get('linked_fix_id') or '-'))}\n\n"
+            f"{sanitize_terminal_text(str(inc.get('summary') or ''))}\n"
             f"{triage_detail}\n"
             f"[bold]Containment Actions:[/bold]\n{actions_str}\n\n"
-            f"[bold]Evidence:[/bold]\n{json.dumps(inc.get('evidence') or {}, indent=2)[:1500]}",
+            f"[bold]Evidence:[/bold]\n{sanitize_terminal_text(json.dumps(inc.get('evidence') or {}, indent=2)[:1500])}",
             title=f"Incident {inc['id'][:12]}",
             subtitle=inc["id"],
         )
