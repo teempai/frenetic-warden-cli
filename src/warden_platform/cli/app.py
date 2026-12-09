@@ -176,12 +176,13 @@ def cmd_login(
         "-w",
         help="Optional display name for your new workspace on first sign-in.",
     ),
-    corpus: str = typer.Option(
-        "on",
+    corpus: str | None = typer.Option(
+        None,
         "--corpus",
         help=(
-            "Anonymized vulnerability-pattern corpus contribution: on (default) | off. "
-            "Only anonymized vulnerability/fix patterns are collected; no repository source code is stored."
+            "Override anonymized vulnerability-pattern corpus contribution: on | off "
+            "(defaults to your browser sign-in choice; ON by default for new workspaces; "
+            "no repository source code is stored)."
         ),
     ),
     no_browser: bool = typer.Option(False, "--no-browser", help="Print login URL without opening a browser."),
@@ -189,13 +190,17 @@ def cmd_login(
     api_url: str | None = typer.Option(None, "--api-url", help="Override Control Plane API URL."),
 ) -> None:
     """Sign in to Frenetic Warden Platform (stores a scoped session token in OS keyring)."""
-    corpus_val = corpus.strip().lower()
-    if corpus_val not in {"on", "off"}:
-        _fail(ValueError("`--corpus` must be `on` or `off`."))
+    corpus_val: str | None = None
+    if corpus is not None:
+        corpus_val = corpus.strip().lower()
+        if corpus_val not in {"on", "off"}:
+            _fail(ValueError("`--corpus` must be `on` or `off`."))
     client = _get_client(api_url)
     start_body: dict[str, object] = {"provider": provider, "invite_code": invite}
     if workspace is not None:
         start_body["workspace_name"] = workspace
+    if corpus_val is not None:
+        start_body["contribute_anonymized_corpus"] = corpus_val == "on"
     try:
         started = client.request(
             "POST",
@@ -204,20 +209,48 @@ def cmd_login(
             require_auth=False,
         )
     except WardenAPIError as exc:
-        _fail(exc)
+        if exc.status_code == 422 and "contribute_anonymized_corpus" in start_body:
+            # Rolling-upgrade fallback against an older API without atomic device-flow corpus opt-out.
+            fallback_body = {k: v for k, v in start_body.items() if k != "contribute_anonymized_corpus"}
+            try:
+                started = client.request(
+                    "POST",
+                    "/v1/auth/device/start",
+                    json_body=fallback_body,
+                    require_auth=False,
+                )
+            except WardenAPIError as retry_exc:
+                _fail(retry_exc)
+        else:
+            _fail(exc)
 
     url = started["verification_url"]
     user_code = started["user_code"]
     device_code = started["device_code"]
     interval = max(1, int(started.get("interval_seconds") or 2))
 
+    if corpus_val == "off":
+        corpus_pre_note = (
+            "Anonymized vulnerability-pattern corpus will be set to OFF on sign-in "
+            "(overrides browser default)."
+        )
+    elif corpus_val == "on":
+        corpus_pre_note = (
+            "Anonymized vulnerability-pattern corpus requested ON "
+            "(uncheck in browser or run `warden privacy corpus off` to opt out)."
+        )
+    else:
+        corpus_pre_note = (
+            "Choose anonymized vulnerability-pattern sharing on the browser sign-in page "
+            "(ON by default for new workspaces; uncheck there or pass `--corpus off` to opt out)."
+        )
+
     console.print(
         ledger_panel(
             f"Open: [bold {EMERALD_DARK}]{url}[/bold {EMERALD_DARK}]\n"
             f"Code: [bold]{user_code}[/bold]\n"
             f"Provider: {provider}\n"
-            f"Privacy: Ephemeral analysis only (no source code stored). Anonymized vulnerability-pattern corpus is "
-            f"{'ON by default' if corpus_val == 'on' else 'set to OFF on sign-in'} (`warden privacy corpus on|off`).\n"
+            f"Privacy: Ephemeral analysis only (no source code stored). {corpus_pre_note}\n"
             f"Details: https://freneticsecurity.com/privacy",
             title="Frenetic Warden Sign-In",
             subtitle=provider,
@@ -251,26 +284,33 @@ def cmd_login(
                     f"OS keyring unavailable — token written in plaintext to `{client.token_store.token_file}` (mode 0600). "
                     "For headless/CI machines, prefer setting `WARDEN_API_TOKEN`."
                 )
-            if corpus_val == "off":
+            server_corpus = poll.get("contribute_anonymized_corpus")
+            effective_corpus: bool | None = (
+                bool(server_corpus) if isinstance(server_corpus, bool) else None
+            )
+            if corpus_val == "off" and effective_corpus is not False:
                 try:
                     client.request(
                         "PATCH",
                         "/v1/tenant/privacy",
                         json_body={"contribute_anonymized_corpus": False},
                     )
-                    console.print(
-                        f"[{INK_MUTED}]Anonymized vulnerability-pattern corpus: OFF (opted out). "
-                        f"Re-enable anytime with `warden privacy corpus on`.[/{INK_MUTED}]"
-                    )
+                    effective_corpus = False
                 except WardenAPIError as exc:
                     console.print(
                         f"[{OCHRE_DARK}]Warning: signed in, but could not disable corpus on active workspace ({exc.detail}). "
                         f"Run `warden privacy corpus off` as a workspace admin.[/{OCHRE_DARK}]"
                     )
+                    return
+            if effective_corpus is False:
+                console.print(
+                    f"[{INK_MUTED}]Anonymized vulnerability-pattern corpus: OFF (opted out). "
+                    f"Re-enable anytime with `warden privacy corpus on` or `warden tui` (Shift+P).[/{INK_MUTED}]"
+                )
             else:
                 console.print(
-                    f"[{INK_MUTED}]Anonymized corpus: ON by default (collects only anonymized vulnerability/fix patterns; "
-                    f"no repository source code is stored). Opt out anytime with `warden privacy corpus off`.[/{INK_MUTED}]"
+                    f"[{INK_MUTED}]Anonymized corpus: ON (collects only anonymized vulnerability/fix patterns; "
+                    f"no repository source code is stored). Opt out anytime with `warden privacy corpus off` or `warden tui` (Shift+P).[/{INK_MUTED}]"
                 )
             return
         if st == "denied":

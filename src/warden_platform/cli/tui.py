@@ -404,6 +404,7 @@ class HelpModal(ModalScreen[None]):
             ("b", "Enable workspace Shield telemetry & GitHub App check (observe mode) on 2 Infra"),
             ("g", "Cycle 4 Triage source filter: ALL → LIVE → DRIFT → CODE"),
             ("K   (Shift+K)", "Pause / resume untrusted sandbox execution (fail-closed kill switch)"),
+            ("P   (Shift+P)", "Inspect data handling & toggle anonymized vulnerability corpus opt-out"),
             ("-   or  Del", "Remove selected repo (1 Repos) OR infrastructure target (2 Infra)"),
             ("t", "Toggle Mineral Editorial Light / Dark mode (saved automatically)"),
             ("r", "Refresh all views immediately (auto-refreshes every 12s)"),
@@ -1124,9 +1125,9 @@ class ConnectRepoModal(ModalScreen[bool]):
         background: rgba(10, 13, 12, 0.62);
     }
     #connect-dialog {
-        width: 78;
+        width: 82;
         height: auto;
-        max-height: 90%;
+        max-height: 94%;
         overflow-y: auto;
         background: $ledger-surface;
         color: $ledger-ink;
@@ -1214,6 +1215,7 @@ class ConnectRepoModal(ModalScreen[bool]):
         quota_label: str,
         auto_start: str | None = None,
         ignored_repos: list[dict[str, Any]] | None = None,
+        contribute_corpus: bool | None = None,
     ) -> None:
         super().__init__()
         self._api = api
@@ -1221,6 +1223,7 @@ class ConnectRepoModal(ModalScreen[bool]):
         self._quota_label = quota_label
         self._auto_start = auto_start
         self._ignored_repos: list[dict[str, Any]] = list(ignored_repos or [])
+        self._contribute_corpus = contribute_corpus
         self._restore_map: dict[str, str] = {}
         self._install_url: str = ""
         self._did_connect: bool = False
@@ -1241,7 +1244,17 @@ class ConnectRepoModal(ModalScreen[bool]):
         intro.append("• Core App ", style=f"bold {pal.emerald}")
         intro.append("(read-only): select repositories to monitor, scan, and triage.\n", style=pal.ink_muted)
         intro.append("• Auto-PR App ", style=f"bold {pal.ink}")
-        intro.append("(opt-in writes): required only for repositories where you enable Auto-PR.", style=pal.ink_muted)
+        intro.append("(opt-in writes): required only for repositories where you enable Auto-PR.\n", style=pal.ink_muted)
+        intro.append("• Privacy: ", style=f"bold {pal.ink}")
+        corpus_txt = (
+            "OFF (opted out)"
+            if self._contribute_corpus is False
+            else "ON (Shift+P to opt out)"
+        )
+        intro.append(
+            f"Ephemeral EU (Helsinki) analysis only; corpus {corpus_txt}.",
+            style=pal.ink_muted,
+        )
         with card:
             yield Static(intro)
             with Horizontal(id="connect-actions"):
@@ -2022,6 +2035,122 @@ class RemoveInfraModal(ModalScreen[bool]):
         self.dismiss(False)
 
 
+class PrivacySettingsModal(ModalScreen[bool | None]):
+    """Workspace privacy & anonymized vulnerability-pattern corpus opt-out dialog (`Shift+P`)."""
+
+    BINDINGS = [Binding("escape", "cancel", "Cancel", priority=True)]
+
+    DEFAULT_CSS = """
+    PrivacySettingsModal {
+        align: center middle;
+        background: rgba(10, 13, 12, 0.62);
+    }
+    #privacy-dialog {
+        width: 78;
+        height: auto;
+        background: $ledger-surface;
+        color: $ledger-ink;
+        border: solid $ledger-border;
+        border-title-color: $ledger-ink;
+        border-title-style: bold;
+        border-title-background: $ledger-surface;
+        border-subtitle-color: $ledger-ink-muted;
+        border-subtitle-background: $ledger-surface;
+        padding: 1 2;
+    }
+    #privacy-footer {
+        height: auto;
+        margin-top: 1;
+        align: right middle;
+    }
+    #btn-privacy-toggle {
+        background: #1E6B52;
+        color: #FFFFFF;
+        border: none;
+        margin-right: 1;
+    }
+    #btn-privacy-toggle.optout {
+        background: $ledger-subtle;
+        color: $ledger-ink;
+        border: solid $ledger-border;
+    }
+    #btn-privacy-close {
+        background: $ledger-surface;
+        color: $ledger-ink-muted;
+        border: solid $ledger-border;
+    }
+    """
+
+    def __init__(
+        self,
+        *,
+        workspace_label: str,
+        role: str,
+        contribute_corpus: bool,
+    ) -> None:
+        super().__init__()
+        self._workspace_label = workspace_label
+        self._role = role
+        self._contribute_corpus = contribute_corpus
+
+    def compose(self) -> ComposeResult:
+        pal = get_palette(bool(getattr(self.app, "_dark_mode", False)))
+        can_edit = self._role.strip().lower() in {"", "owner", "admin"}
+        card = Vertical(id="privacy-dialog")
+        card.border_title = "■ Privacy & Data Handling"
+        card.border_subtitle = (
+            f"{self._workspace_label} ({self._role})" if self._role else self._workspace_label
+        )
+        body = Text()
+        body.append("Code Analysis:      ", style=pal.ink_muted)
+        body.append("Ephemeral EU (Helsinki) workers · air-gapped gVisor · zero persistent source storage\n", style=pal.ink)
+        body.append("Anonymized Corpus:  ", style=pal.ink_muted)
+        if self._contribute_corpus:
+            body.append("● ON ", style=f"bold {pal.emerald}")
+            body.append("(contributing AST-anonymized vulnerability/fix patterns)\n", style=pal.ink)
+        else:
+            body.append("○ OFF ", style=f"bold {pal.ink_muted}")
+            body.append("(opted out — zero corpus samples emitted for this workspace)\n", style=pal.ink)
+        body.append("\n")
+        body.append(
+            "When enabled, Warden emits only structurally anonymized vulnerability & fix patterns "
+            "(never raw source code, secrets, or tenant identifiers). Free opt-out and opt-in for every workspace.\n",
+            style=pal.ink_muted,
+        )
+        body.append("Policy & GDPR/DPA:  ", style=pal.ink_muted)
+        body.append("https://freneticsecurity.com/privacy/", style=f"bold {pal.emerald}")
+        if not can_edit:
+            body.append(
+                "\n\nOnly workspace owners or admins can change this setting.",
+                style=pal.ochre,
+            )
+        with card:
+            yield Static(body, id="privacy-summary")
+            with Horizontal(id="privacy-footer"):
+                if can_edit:
+                    btn_label = (
+                        "Disable Anonymized Corpus (Opt Out)"
+                        if self._contribute_corpus
+                        else "Enable Anonymized Corpus"
+                    )
+                    toggle_btn = Button(btn_label, id="btn-privacy-toggle")
+                    if self._contribute_corpus:
+                        toggle_btn.add_class("optout")
+                    yield toggle_btn
+                yield Button("Close (Esc)", id="btn-privacy-close")
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+    @on(Button.Pressed, "#btn-privacy-toggle")
+    def _toggle(self) -> None:
+        self.dismiss(not self._contribute_corpus)
+
+    @on(Button.Pressed, "#btn-privacy-close")
+    def _close(self) -> None:
+        self.dismiss(None)
+
+
 class ContainIncidentModal(ModalScreen[dict[str, str] | None]):
     """Reversible containment picker for a runtime/drift incident (`F4` / `a` on 4 Triage)."""
 
@@ -2165,6 +2294,7 @@ class WardenRemoteTUI(App[None]):
         Binding("b", "bootstrap_infra", "Bootstrap Shield", show=False),
         Binding("g", "cycle_triage_source", "Triage source filter", show=False),
         Binding("K", "toggle_sandbox_pause", "Pause/resume sandbox", show=False),
+        Binding("P", "open_privacy_modal", "Privacy & corpus", show=False),
         Binding("minus", "remove_repo_selected", "Remove", show=False),
         Binding("delete", "remove_repo_selected", "Remove", show=False),
         Binding("t", "toggle_theme", "Theme", show=False),
@@ -2582,6 +2712,7 @@ class WardenRemoteTUI(App[None]):
             yield ActionChip("g", "Source", "cycle_triage_source", id="chip-source")
             yield ActionChip("F7", "Filter", "toggle_filter", id="chip-filter")
             yield ActionChip("F8", "SARIF", "export_sarif", id="chip-sarif")
+            yield ActionChip("P", "Privacy", "open_privacy_modal", id="chip-privacy")
             yield ActionChip("F1", "Help", "help", id="chip-help")
             yield ActionChip("F10", "Quit", "quit", id="chip-quit")
             yield Static("", id="action-spacer")
@@ -2611,7 +2742,7 @@ class WardenRemoteTUI(App[None]):
             triage_chips |= {"chip-approve", "chip-open-pr", "chip-reject"}
 
         visible_by_tab: dict[str, set[str]] = {
-            "repos": {"chip-connect", "chip-remove", "chip-scan", "chip-sarif", "chip-filter", "chip-help", "chip-quit"},
+            "repos": {"chip-connect", "chip-remove", "chip-scan", "chip-sarif", "chip-privacy", "chip-filter", "chip-help", "chip-quit"},
             "infra": {
                 "chip-infra-add",
                 "chip-infra-bootstrap",
@@ -3628,6 +3759,11 @@ class WardenRemoteTUI(App[None]):
         else:
             rollout_repos_count = sum(1 for r in self._repos if r.get("rollout_installation_id"))
             rollout_app_connected = rollout_repos_count > 0
+
+        if isinstance(tenant, dict) and tenant.get("contribute_anonymized_corpus") is False:
+            t.append("○ ", style=INV_MUTED)
+            t.append("Corpus OFF", style=INV_MUTED)
+            t.append("  ", style=INV_MUTED)
 
         if killed:
             t.append("● ", style=CLAY)
@@ -5134,6 +5270,60 @@ class WardenRemoteTUI(App[None]):
         except Exception as exc:
             self._set_toast(f"✗ Shield bootstrap failed: {exc}", error=True)
 
+    def action_open_privacy_modal(self) -> None:
+        tenant = self._session.get("tenant") if isinstance(self._session, dict) else None
+        ws_label = (
+            str(tenant.get("name") or tenant.get("slug"))
+            if isinstance(tenant, dict) and (tenant.get("name") or tenant.get("slug"))
+            else "active workspace"
+        )
+        role = str(self._session.get("role") or "") if isinstance(self._session, dict) else ""
+        current_corpus = (
+            bool(tenant.get("contribute_anonymized_corpus", True))
+            if isinstance(tenant, dict)
+            else True
+        )
+
+        def _after_privacy(new_state: bool | None) -> None:
+            if new_state is None:
+                return
+            self._set_toast(
+                "Enabling anonymized vulnerability corpus…"
+                if new_state
+                else "Disabling anonymized vulnerability corpus…"
+            )
+            self.run_worker(self._do_update_privacy(new_state))
+
+        self.push_screen(
+            PrivacySettingsModal(
+                workspace_label=ws_label,
+                role=role,
+                contribute_corpus=current_corpus,
+            ),
+            _after_privacy,
+        )
+
+    async def _do_update_privacy(self, enabled: bool) -> None:
+        try:
+            res = await asyncio.to_thread(
+                self.api.request,
+                "PATCH",
+                "/v1/tenant/privacy",
+                json_body={"contribute_anonymized_corpus": enabled},
+            )
+            persisted = bool(res.get("contribute_anonymized_corpus", enabled))
+            if isinstance(self._session, dict) and isinstance(self._session.get("tenant"), dict):
+                self._session["tenant"]["contribute_anonymized_corpus"] = persisted
+            self._update_top_status()
+            self._set_toast(
+                "● Anonymized vulnerability corpus enabled"
+                if persisted
+                else "○ Anonymized vulnerability corpus disabled (opted out)"
+            )
+            self.action_refresh()
+        except Exception as exc:
+            self._set_toast(f"✗ Privacy update failed: {exc}", error=True)
+
     def action_toggle_sandbox_pause(self) -> None:
         paused = bool((self._shield_summary or {}).get("sandbox_paused"))
         target_state = not paused
@@ -5195,6 +5385,11 @@ class WardenRemoteTUI(App[None]):
                 self._set_toast("Refreshing connected repositories…")
                 self.action_refresh()
 
+        corpus_pref = (
+            bool(tenant["contribute_anonymized_corpus"])
+            if isinstance(tenant, dict) and "contribute_anonymized_corpus" in tenant
+            else None
+        )
         self.push_screen(
             ConnectRepoModal(
                 self.api,
@@ -5202,6 +5397,7 @@ class WardenRemoteTUI(App[None]):
                 quota_label=quota_label,
                 auto_start=auto_start,
                 ignored_repos=list(self._ignored_repos),
+                contribute_corpus=corpus_pref,
             ),
             _after_connect,
         )
