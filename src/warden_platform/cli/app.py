@@ -74,7 +74,7 @@ fixes_app = typer.Typer(help="Review verified patches, diffs, and sandbox valida
 policy_app = typer.Typer(help="Configure per-repository Auto-PR and sandbox test policies.")
 rollout_app = typer.Typer(help="Inspect Rollout Pull Requests and toggle workspace kill switch.")
 actions_app = typer.Typer(
-    help="Unified outbound Actions: customer containment orders (approve/release) and GitHub PR rollouts.",
+    help="Unified Actions: containment orders, virtual patches, verified code/IaC patches, and GitHub PRs.",
     invoke_without_command=True,
 )
 vp_app = typer.Typer(
@@ -97,6 +97,7 @@ app.add_typer(members_app, name="members")
 app.add_typer(repos_app, name="repos")
 app.add_typer(infra_app, name="infra")
 app.add_typer(incidents_app, name="incidents")
+app.add_typer(advisories_app, name="threats")
 app.add_typer(advisories_app, name="advisories")
 app.add_typer(supply_chain_app, name="supply-chain")
 app.add_typer(audits_app, name="audits")
@@ -1539,6 +1540,13 @@ def cmd_fixes_show(
         manual_reason = _extract_manual_check_reason(fx)
         if manual_reason:
             extra_lines.append(f"Manual Check Reason: {manual_reason}")
+    if fx.get("file_path"):
+        loc = f"{fx['file_path']}:{fx['line_number']}" if fx.get("line_number") else str(fx["file_path"])
+        extra_lines.append(f"Location: {loc}")
+    if fx.get("validation_summary"):
+        extra_lines.append(f"Validation Proof: {fx['validation_summary']}")
+    if fx.get("action_impact"):
+        extra_lines.append(f"Impact: {fx['action_impact']}")
     zdr = fx.get("zdr_receipt")
     if isinstance(zdr, dict) and zdr:
         region = zdr.get("inference_region", "eu")
@@ -1548,12 +1556,13 @@ def cmd_fixes_show(
             f"Privacy Receipt: region={region} | zero_data_retention={zdr_enforced} | test_output_shared={shared}"
         )
     extra_block = ("\n" + "\n".join(extra_lines)) if extra_lines else ""
+    why_block = str(fx.get("why_necessary") or fx.get("triage_reasoning") or fx.get("summary") or "").strip()
     console.print(
         ledger_panel(
             f"[bold]{fx['title']}[/bold]\n"
             f"Severity: {fx['severity']} | Validation: {val_display} | Review: {fx['review_status']}\n"
             f"Checks: {checks_line}{extra_block}\n\n"
-            f"{fx.get('summary') or ''}",
+            f"[bold]Why this fix is necessary:[/bold]\n{why_block}",
             title=f"Verified Fix {fx['id'][:12]}",
             subtitle=fx["id"],
         )
@@ -3099,14 +3108,17 @@ def _render_actions_list(*, status_filter: str | None, limit: int, api_url: str 
         _fail(exc)
 
     orders = data.get("containment_orders") or []
+    vps = data.get("virtual_patches") or []
+    fixes = data.get("fixes") or []
     prs = data.get("pull_requests") or []
     counts = data.get("counts") or {}
-    table = ledger_table("Outbound Actions · Containment Orders & Rollout PRs")
+    table = ledger_table("Unified Actions · Containment, Virtual Patches, Verified Fixes & PRs")
     table.add_column("TYPE", no_wrap=True)
     table.add_column("ID / PR", no_wrap=True)
     table.add_column("STATE", no_wrap=True)
-    table.add_column("ACTION / BRANCH", ratio=2)
+    table.add_column("PROCEDURE", ratio=2)
     table.add_column("TARGET / REPO", ratio=2)
+    table.add_column("WHY", ratio=2)
     table.add_column("AGE", no_wrap=True)
     for o in orders:
         st = str(o.get("status") or "-")
@@ -3115,27 +3127,70 @@ def _render_actions_list(*, status_filter: str | None, limit: int, api_url: str 
             if st in {"PENDING_APPROVAL", "DISPATCHED", "RELEASE_PENDING"}
             else (CLAY if st in {"APPLIED", "FAILED", "REJECTED"} else EMERALD_DARK)
         )
+        why_s = str(o.get("incident_title") or o.get("why_necessary") or o.get("reason") or "-")[:70]
         table.add_row(
             f"[bold]{str(o.get('tier') or 'contain')}[/bold]",
             str(o.get("id") or "")[:10],
             f"[{st_color}]{st}[/{st_color}]",
             str(o.get("action") or "-"),
             str(o.get("target_key") or o.get("target_name") or "-"),
+            why_s,
             relative_time(o.get("created_at")),
         )
+    for vp in vps:
+        st = str(vp.get("status") or "-")
+        st_color = OCHRE_DARK if st in {"PENDING_APPROVAL", "SHADOW"} else (CLAY if st == "ACTIVE_BLOCK" else EMERALD_DARK)
+        why_s = str(vp.get("why_necessary") or vp.get("summary") or "-")[:70]
+        table.add_row(
+            "virtual_patch",
+            str(vp.get("id") or "")[:10],
+            f"[{st_color}]{st}[/{st_color}]",
+            str(vp.get("title") or vp.get("rule_id") or "-")[:40],
+            str(vp.get("target_key") or vp.get("repo_slug") or "-"),
+            why_s,
+            relative_time(vp.get("created_at")),
+        )
+    linked_pr_ids: set[str] = set()
+    for fx in fixes:
+        pr_obj = fx.get("pull_request") if isinstance(fx.get("pull_request"), dict) else None
+        if pr_obj and pr_obj.get("id"):
+            linked_pr_ids.add(str(pr_obj["id"]))
+        pr_st = str((pr_obj or {}).get("status") or "").upper()
+        if pr_obj and pr_st in {"OPEN", "DRAFT", "MERGED"}:
+            id_col = f"#{pr_obj.get('pr_number', '-')}"
+            st_col = f"[{EMERALD_DARK}]PR {pr_st}[/{EMERALD_DARK}]"
+        else:
+            id_col = str(fx.get("id") or "")[:10]
+            rev_u = str(fx.get("review_status") or "UNREVIEWED").upper()
+            st_col = f"[{EMERALD_DARK}]{rev_u}[/{EMERALD_DARK}]" if rev_u == "APPROVED" else f"[{OCHRE_DARK}]{rev_u}[/{OCHRE_DARK}]"
+        why_s = str(fx.get("why_necessary") or fx.get("summary") or "-")[:70]
+        table.add_row(
+            f"patch:{str(fx.get('severity') or '').lower() or 'code'}",
+            id_col,
+            st_col,
+            str(fx.get("title") or "-")[:40],
+            str(fx.get("repo_slug") or "-"),
+            why_s,
+            relative_time(fx.get("created_at")),
+        )
     for p in prs:
+        if p.get("id") and str(p["id"]) in linked_pr_ids:
+            continue
+        why_s = str(p.get("why_necessary") or p.get("pr_url") or "-")[:70]
         table.add_row(
             "github_pr",
             f"#{p.get('pr_number', '-')}",
             f"[{EMERALD_DARK}]{p.get('status', '-')}[/{EMERALD_DARK}]",
             str(p.get("branch_name") or "-"),
             str(p.get("repo_slug") or "-"),
+            why_s,
             relative_time(p.get("updated_at") or p.get("created_at")),
         )
     console.print(table)
     console.print(
         f"[{INK_MUTED}]Pending approval: {counts.get('pending_approval', 0)} · "
         f"Active containments: {counts.get('active_containments', 0)} · "
+        f"Patches: {counts.get('open_fixes', len(fixes))} · "
         f"Open PRs: {counts.get('open_prs', 0)}[/{INK_MUTED}]"
     )
 

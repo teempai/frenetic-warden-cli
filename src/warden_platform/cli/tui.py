@@ -1,9 +1,9 @@
 """`B · Ledger` (Mineral Editorial v2.0) remote Textual TUI for Frenetic Warden Cloud.
 
 Thin stateless terminal console backed strictly by the Frenetic Warden Control Plane API
-(`api.freneticsecurity.com`). Provides five numbered views — Repos, Advisories, Triage,
-Fixes, and Pull Requests — with live split detail panes, full Stage-1 triage observability,
-and interactive review/rollout actions.
+(`api.freneticsecurity.com`). Provides five numbered views — Repos, Infra, Threats,
+Triage, and unified Actions (containment orders, virtual patches, verified fixes & PRs) —
+with live split detail panes, full AI "why" observability, and interactive approvals.
 """
 
 from __future__ import annotations
@@ -123,10 +123,9 @@ def _save_ui_dark_pref(dark: bool) -> None:
 _TAB_META: list[tuple[str, str, str]] = [
     ("repos", "1", "Repos"),
     ("infra", "2", "Infra"),
-    ("advisories", "3", "Advisories"),
+    ("advisories", "3", "Threats"),
     ("triage", "4", "Triage"),
-    ("fixes", "5", "Fixes"),
-    ("prs", "6", "Actions"),
+    ("prs", "5", "Actions"),
 ]
 
 _TAB_TABLE_IDS = {
@@ -134,7 +133,6 @@ _TAB_TABLE_IDS = {
     "infra": "#tbl-infra",
     "advisories": "#tbl-advisories",
     "triage": "#tbl-triage",
-    "fixes": "#tbl-fixes",
     "prs": "#tbl-prs",
 }
 
@@ -174,22 +172,13 @@ _TABLE_COLUMNS: dict[str, tuple[tuple[str, str, int], ...]] = {
         ("fix", "PIPELINE / FIX", 17),
         ("age", "AGE", 8),
     ),
-    "fixes": (
-        ("fix_id", "FIX ID", 10),
-        ("sev", "SEV", 10),
-        ("verification", "VERIFICATION", 13),
-        ("review", "REVIEW", 12),
-        ("resolution", "RESOLUTION", 11),
-        ("repo", "REPOSITORY", 22),
-        ("title", "TITLE", 32),
-    ),
     "prs": (
         ("kind", "TYPE", 12),
         ("status", "STATE", 16),
-        ("action", "ACTION / PR", 24),
+        ("action", "PROCEDURE", 28),
         ("target", "TARGET / REPO", 24),
-        ("detail", "DETAIL", 34),
-        ("age", "AGE", 10),
+        ("why", "WHY / SUMMARY", 32),
+        ("age", "AGE", 9),
     ),
 }
 
@@ -390,20 +379,20 @@ class HelpModal(ModalScreen[None]):
     def _build_help_text(pal: LedgerPalette = LIGHT_PALETTE) -> Text:
         t = Text()
         rows = [
-            ("1 – 6", "Switch views: 1 Repos · 2 Infra · 3 Advisories · 4 Triage · 5 Fixes · 6 Actions"),
+            ("1 – 5", "Switch views: 1 Repos · 2 Infra · 3 Threats · 4 Triage · 5 Actions"),
             ("↑ / ↓ / j / k", "Move row cursor and inspect live split detail panes"),
             ("F1  or  ?", "Toggle this keyboard shortcut reference"),
-            ("F2  or  s", "Scan repo (1 Repos), Probe target (2 Infra), or AI Triage incident (4 Triage)"),
-            ("F3  or  Enter", "Open full-screen detail inspector (reasoning, live evidence, receipt, diff)"),
-            ("F4  or  a", "Approve fix / Contain incident (4 Triage) / Approve order (6 Actions)"),
-            ("F5  or  o", "Open Pull Request (Fixes) OR Remediate incident → PR (4 Triage)"),
-            ("F6  or  x", "Reject fix / Release incident (4 Triage) / Release or cancel order (6 Actions)"),
+            ("F2  or  s", "Scan repo (1 Repos / 3 Threats), Probe (2 Infra), or AI Triage (4 Triage)"),
+            ("F3  or  Enter", "Open full-screen detail inspector (why necessary, evidence, receipt, diff)"),
+            ("F4  or  a", "Contain (4 Triage) / Approve order, promote virtual patch, or approve patch (5 Actions)"),
+            ("F5  or  o", "Open Pull Request for patch (5 Actions / 4 Triage) OR Remediate incident → PR"),
+            ("F6  or  x", "Release incident (4 Triage) / Release order, retire v-patch, or reject patch (5 Actions)"),
             ("F7  or  /", "Toggle live filter bar (Esc clears & closes filter)"),
             ("F8  or  e", "Export SARIF 2.1.0 report for selected repository to local file"),
             ("Click POLICY / p", "Configure Auto-PR rules (1 Repos) OR Containment ladder (2 Infra)"),
             ("c   or  +", "Connect GitHub repos (1 Repos) OR Infrastructure target (2 Infra)"),
             ("b", "Enable workspace Shield telemetry & GitHub App check (observe mode) on 2 Infra"),
-            ("g", "Cycle filter: 4 Triage (ALL/LIVE/DRIFT/CODE) · 6 Actions (ALL/CONTAINMENT/PRS)"),
+            ("g", "Cycle filter: 4 Triage (ALL/LIVE/DRIFT/CODE) · 5 Actions (ALL/APPROVAL/CONTAIN/PATCHES)"),
             ("K   (Shift+K)", "Pause / resume untrusted sandbox execution (fail-closed kill switch)"),
             ("P   (Shift+P)", "Inspect data handling & toggle anonymized vulnerability corpus opt-out"),
             ("-   or  Del", "Remove selected repo (1 Repos) OR infrastructure target (2 Infra)"),
@@ -420,8 +409,8 @@ class HelpModal(ModalScreen[None]):
         t.append("Workflow: ", style=f"bold {pal.ink}")
         t.append(
             "1 Repos (connect & Auto-PR) → 2 Infra (Live Shield posture, air-gap canary, eBPF) "
-            "→ 3 Advisories (global GHSA/OSV/KEV feed) → 4 Triage (unified runtime incidents + drift + code) "
-            "→ 5 Fixes (verified patches) → 6 Actions (Containment Orders + Auto-PR Pull Requests).",
+            "→ 3 Threats (global GHSA/OSV/KEV feed) → 4 Triage (unified runtime incidents + drift + code) "
+            "→ 5 Actions (Containment Orders, Virtual Patches & Verified Code/IaC Patches/PRs).",
             style=pal.ink_muted,
         )
         return t
@@ -2223,7 +2212,7 @@ class ContainIncidentModal(ModalScreen[dict[str, str] | None]):
                 style=f"bold {pal.emerald}",
             )
         body.append(
-            "\nChoose a low-blast-radius, reversible containment action (tracked in 6 Actions; undo via F6 Release):",
+            "\nChoose a low-blast-radius, reversible containment action (tracked in 5 Actions; undo via F6 Release):",
             style=pal.ink_muted,
         )
         ev = self._inc.get("evidence") or {}
@@ -2296,10 +2285,9 @@ class WardenRemoteTUI(App[None]):
     BINDINGS = [
         Binding("1", "tab_repos", "Repositories", show=False),
         Binding("2", "tab_infra", "Infra", show=False),
-        Binding("3", "tab_advisories", "Advisories", show=False),
+        Binding("3", "tab_advisories", "Threats", show=False),
         Binding("4", "tab_triage", "Triage", show=False),
-        Binding("5", "tab_fixes", "Fixes", show=False),
-        Binding("6", "tab_prs", "Actions", show=False),
+        Binding("5", "tab_prs", "Actions", show=False),
         Binding("f1", "help", "Help", priority=True),
         Binding("question_mark", "help", "Help", show=False),
         Binding("f2", "scan_selected", "Scan", priority=True),
@@ -2657,7 +2645,8 @@ class WardenRemoteTUI(App[None]):
         self._fixes_by_repo_adv: dict[tuple[str, str], dict[str, Any]] = {}
         self._prs: list[dict[str, Any]] = []
         self._action_orders: list[dict[str, Any]] = []
-        self._actions_source_filter: str | None = None  # None=ALL | CONTAINMENT | PRS
+        self._action_virtual_patches: list[dict[str, Any]] = []
+        self._actions_source_filter: str | None = None  # None=ALL | NEEDS APPROVAL | CONTAINMENT | PATCHES & PRS
         self._advisory_feed: str = ""
 
         # Currently displayed (filtered + sorted) rows per tab
@@ -2666,7 +2655,6 @@ class WardenRemoteTUI(App[None]):
             "infra": [],
             "advisories": [],
             "triage": [],
-            "fixes": [],
             "prs": [],
         }
 
@@ -2712,7 +2700,6 @@ class WardenRemoteTUI(App[None]):
                     yield LedgerDataTable(id="tbl-infra", cursor_type="row", zebra_stripes=True)
                     yield LedgerDataTable(id="tbl-advisories", cursor_type="row", zebra_stripes=True)
                     yield LedgerDataTable(id="tbl-triage", cursor_type="row", zebra_stripes=True)
-                    yield LedgerDataTable(id="tbl-fixes", cursor_type="row", zebra_stripes=True)
                     yield LedgerDataTable(id="tbl-prs", cursor_type="row", zebra_stripes=True)
                 with Horizontal(id="table-footer"):
                     yield Static("row 0 of 0", id="table-footer-left")
@@ -2776,12 +2763,22 @@ class WardenRemoteTUI(App[None]):
 
         actions_chips = {"chip-detail", "chip-source", "chip-filter", "chip-help", "chip-quit"}
         act_rec = self._selected_record() if self._active_tab == "prs" else None
-        if act_rec and act_rec.get("_action_kind") == "order":
-            st_u = str(act_rec.get("status") or "").upper()
-            if st_u == "PENDING_APPROVAL":
-                actions_chips.add("chip-approve")
-            if st_u in {"PENDING_APPROVAL", "DISPATCHED", "APPLIED"}:
-                actions_chips.add("chip-inc-release")
+        if act_rec:
+            ak = act_rec.get("_action_kind")
+            if ak == "order":
+                st_u = str(act_rec.get("status") or "").upper()
+                if st_u == "PENDING_APPROVAL":
+                    actions_chips.add("chip-approve")
+                if st_u in {"PENDING_APPROVAL", "DISPATCHED", "APPLIED"}:
+                    actions_chips.add("chip-inc-release")
+            elif ak == "virtual_patch":
+                st_u = str(act_rec.get("status") or "").upper()
+                if st_u in {"PENDING_APPROVAL", "SHADOW"}:
+                    actions_chips.add("chip-approve")
+                if st_u in {"PENDING_APPROVAL", "SHADOW", "ACTIVE_BLOCK"}:
+                    actions_chips.add("chip-inc-release")
+            elif ak == "fix":
+                actions_chips |= {"chip-approve", "chip-open-pr", "chip-reject"}
 
         visible_by_tab: dict[str, set[str]] = {
             "repos": {"chip-connect", "chip-remove", "chip-scan", "chip-sarif", "chip-privacy", "chip-filter", "chip-help", "chip-quit"},
@@ -2799,7 +2796,6 @@ class WardenRemoteTUI(App[None]):
             },
             "advisories": {"chip-scan", "chip-detail", "chip-filter", "chip-help", "chip-quit"},
             "triage": triage_chips,
-            "fixes": {"chip-detail", "chip-approve", "chip-open-pr", "chip-reject", "chip-filter", "chip-help", "chip-quit"},
             "prs": actions_chips,
         }
         allowed = visible_by_tab.get(self._active_tab, set())
@@ -2836,7 +2832,7 @@ class WardenRemoteTUI(App[None]):
     def _maybe_auto_refresh(self) -> None:
         if (
             len(self.screen_stack) == 1
-            and self._active_tab in {"repos", "infra", "advisories", "triage", "fixes", "prs"}
+            and self._active_tab in {"repos", "infra", "advisories", "triage", "prs"}
             and (self._refresh_worker is None or self._refresh_worker.is_finished)
         ):
             self.action_refresh()
@@ -2934,9 +2930,7 @@ class WardenRemoteTUI(App[None]):
         # Refresh views that display repo slugs once repos arrive
         if self._triage or self._audits:
             self._render_triage_table()
-        if self._fixes:
-            self._render_fixes_table()
-        if self._prs:
+        if self._fixes or self._prs or self._action_orders or self._action_virtual_patches:
             self._render_prs_table()
         self._update_nav_tabs()
         self._update_top_status()
@@ -3077,39 +3071,53 @@ class WardenRemoteTUI(App[None]):
         try:
             data = await asyncio.to_thread(self.api.request, "GET", "/v1/fixes")
             fixes = (data.get("fixes") or []) if isinstance(data, dict) else []
-            self._fixes = fixes
-            self._index_fixes(fixes)
-        except Exception as exc:
-            self._render_table_error("fixes", str(exc))
+            if fixes or not self._fixes:
+                self._fixes = fixes
+                self._index_fixes(fixes)
+        except Exception:
             return
-        self._render_fixes_table()
+        self._render_prs_table()
         # Re-render Triage so 4-dot fix badges & right-pane diffs link immediately
         if self._triage or self._audits:
             self._render_triage_table()
         self._update_nav_tabs()
         self._render_summary_ribbon()
-        if self._active_tab in {"fixes", "triage", "prs"}:
+        if self._active_tab in {"triage", "prs"}:
+            self._sync_action_bar_for_tab()
             self._render_detail_panes()
 
     async def _load_prs(self) -> None:
         try:
             data = await asyncio.to_thread(self.api.request, "GET", "/v1/actions")
-            if isinstance(data, dict) and ("containment_orders" in data or "pull_requests" in data):
+            if isinstance(data, dict) and (
+                "containment_orders" in data
+                or "pull_requests" in data
+                or "virtual_patches" in data
+                or "fixes" in data
+            ):
                 self._action_orders = list(data.get("containment_orders") or [])
+                self._action_virtual_patches = list(data.get("virtual_patches") or [])
                 self._prs = list(data.get("pull_requests") or [])
+                if "fixes" in data and isinstance(data.get("fixes"), list):
+                    self._fixes = list(data.get("fixes") or [])
+                    self._index_fixes(self._fixes)
             else:
                 pr_data = await asyncio.to_thread(self.api.request, "GET", "/v1/rollout/prs")
                 self._action_orders = []
+                self._action_virtual_patches = []
                 self._prs = (pr_data.get("pull_requests") or []) if isinstance(pr_data, dict) else []
         except Exception:
             try:
                 pr_data = await asyncio.to_thread(self.api.request, "GET", "/v1/rollout/prs")
                 self._action_orders = []
+                self._action_virtual_patches = []
                 self._prs = (pr_data.get("pull_requests") or []) if isinstance(pr_data, dict) else []
             except Exception as exc:
                 self._render_table_error("prs", str(exc))
                 return
         self._render_prs_table()
+        if self._triage or self._audits:
+            self._render_triage_table()
         self._update_nav_tabs()
         self._render_summary_ribbon()
         if self._active_tab == "prs":
@@ -3146,7 +3154,8 @@ class WardenRemoteTUI(App[None]):
                 or f"{rec.get('source')}:{rec.get('external_id')}:{rec.get('ecosystem')}:{rec.get('package_name')}"
             )
         if tab_key == "prs":
-            return str(rec.get("id") or f"{rec.get('repo_id')}:{rec.get('pr_number')}:{rec.get('branch_name')}")
+            ak = str(rec.get("_action_kind") or "pr")
+            return f"{ak}:{rec.get('id') or rec.get('pr_number') or rec.get('branch_name') or ''}"
         return str(rec.get("id") or "")
 
     def _capture_selection(self, tab_key: str) -> tuple[str | None, int, float, float]:
@@ -3663,44 +3672,92 @@ class WardenRemoteTUI(App[None]):
             prev_scroll_x=prev_scroll_x,
         )
 
-    def _render_fixes_table(self) -> None:
-        selected_id, prev_row, prev_scroll_y, prev_scroll_x = self._capture_selection("fixes")
-        tbl = self._prepare_table_for_rows("fixes")
+    def _build_unified_action_rows(self) -> list[dict[str, Any]]:
+        """Merge containment orders, virtual patches, verified fixes (linked with PRs), and standalone PRs."""
+        sev_rank = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
+        rows_with_priority: list[tuple[tuple[int, int, str], dict[str, Any]]] = []
 
-        shown: list[dict[str, Any]] = []
-        for fx in self._fixes:
-            slug = self._repo_slug_for(fx.get("repo_id"))
-            if not self._matches_filter(
-                fx.get("id"),
-                fx.get("severity"),
-                fx.get("validation_status"),
-                fx.get("review_status"),
-                fx.get("resolution_status"),
-                slug,
-                fx.get("title"),
-                fx.get("advisory_id"),
-            ):
-                continue
-            shown.append(fx)
-            tbl.add_row(
-                _cell_text(str(fx.get("id") or "-")[:10], 10),
-                format_severity_chip(fx.get("severity"), on_dark=self._dark_mode),
-                format_fix_progress(fx.get("validation_status"), on_dark=self._dark_mode),
-                format_review_status(fx.get("review_status"), on_dark=self._dark_mode),
-                _cell_text(fx.get("resolution_status") or "-", 11),
-                _cell_text(slug, 22),
-                _cell_text(fx.get("title") or "-", 32),
+        # Map PRs by included_fix_id / fix_id so fixes and their PRs render as ONE unified row
+        pr_by_fix_id: dict[str, dict[str, Any]] = {}
+        for pr in self._prs:
+            fids = [str(x) for x in (pr.get("included_fix_ids") or []) if x]
+            if pr.get("fix_id"):
+                fids.append(str(pr["fix_id"]))
+            for fid in fids:
+                prev = pr_by_fix_id.get(fid)
+                if prev is None or (
+                    str(prev.get("status") or "").upper() == "CLOSED"
+                    and str(pr.get("status") or "").upper() != "CLOSED"
+                ):
+                    pr_by_fix_id[fid] = pr
+
+        linked_pr_keys: set[str] = set()
+
+        def _pr_key(pr_obj: dict[str, Any]) -> str:
+            return str(
+                pr_obj.get("id")
+                or f"{pr_obj.get('repo_id') or pr_obj.get('repo_slug')}:{pr_obj.get('pr_number')}:{pr_obj.get('branch_name')}"
             )
 
-        self._restore_selection(
-            "fixes",
-            tbl,
-            shown,
-            selected_id=selected_id,
-            prev_row=prev_row,
-            prev_scroll_y=prev_scroll_y,
-            prev_scroll_x=prev_scroll_x,
-        )
+        # 1. Containment orders (live infra / app-edge / control-plane)
+        for o in self._action_orders:
+            st = str(o.get("status") or "").upper()
+            if st == "PENDING_APPROVAL":
+                prio = 0
+            elif st in {"DISPATCHED", "APPLIED", "RELEASE_PENDING"}:
+                prio = 1
+            else:
+                prio = 4
+            row_obj = {"_action_kind": "order", **o}
+            rows_with_priority.append(((prio, 0, str(o.get("created_at") or "")), row_obj))
+
+        # 2. Virtual patches (edge / Cilium L7 / Cloudflare WAF)
+        for vp in self._action_virtual_patches:
+            st = str(vp.get("status") or "").upper()
+            if st == "PENDING_APPROVAL":
+                prio = 0
+            elif st in {"SHADOW", "ACTIVE_BLOCK"}:
+                prio = 1
+            else:
+                prio = 4
+            sr = sev_rank.get(str(vp.get("severity") or "HIGH").upper(), 2)
+            row_obj = {"_action_kind": "virtual_patch", **vp}
+            rows_with_priority.append(((prio, sr, str(vp.get("created_at") or "")), row_obj))
+
+        # 3. Verified code / IaC patches (seamlessly merged with linked PR if opened)
+        for fx in self._fixes:
+            fx_id = str(fx.get("id") or "")
+            linked_pr = fx.get("pull_request") if isinstance(fx.get("pull_request"), dict) else pr_by_fix_id.get(fx_id)
+            if isinstance(linked_pr, dict):
+                linked_pr_keys.add(_pr_key(linked_pr))
+            pr_st = str((linked_pr or {}).get("status") or "").upper() if isinstance(linked_pr, dict) else ""
+            rev_st = str(fx.get("review_status") or "UNREVIEWED").upper()
+            res_st = str(fx.get("resolution_status") or "OPEN").upper()
+            if pr_st in {"OPEN", "DRAFT"}:
+                prio = 3
+            elif pr_st == "MERGED" or res_st == "CLOSED" or rev_st == "REJECTED":
+                prio = 5
+            else:
+                prio = 2
+            sr = sev_rank.get(str(fx.get("severity") or "MEDIUM").upper(), 2)
+            row_obj = {"_action_kind": "fix", **fx}
+            if isinstance(linked_pr, dict):
+                row_obj["pull_request"] = linked_pr
+            rows_with_priority.append(((prio, sr, str(fx.get("created_at") or "")), row_obj))
+
+        # 4. Standalone PRs not already linked to any fix row
+        for pr in self._prs:
+            if _pr_key(pr) in linked_pr_keys:
+                continue
+            pr_st = str(pr.get("status") or "").upper()
+            prio = 3 if pr_st in {"OPEN", "DRAFT"} else 5
+            row_obj = {"_action_kind": "pr", **pr}
+            rows_with_priority.append(((prio, 2, str(pr.get("updated_at") or pr.get("created_at") or "")), row_obj))
+
+        # Sort by urgency bucket ASC, severity ASC, newest created_at DESC (reverse timestamp via negation-free two-pass)
+        rows_with_priority.sort(key=lambda item: item[0][2], reverse=True)
+        rows_with_priority.sort(key=lambda item: (item[0][0], item[0][1]))
+        return [r for _k, r in rows_with_priority]
 
     def _render_prs_table(self) -> None:
         selected_id, prev_row, prev_scroll_y, prev_scroll_x = self._capture_selection("prs")
@@ -3708,18 +3765,34 @@ class WardenRemoteTUI(App[None]):
 
         shown: list[dict[str, Any]] = []
         src_filter = self._actions_source_filter
+        unified = self._build_unified_action_rows()
 
-        if src_filter != "PRS":
-            for o in self._action_orders:
-                row_obj = {"_action_kind": "order", **o}
-                target_lbl = str(o.get("target_key") or o.get("target_name") or "-")
-                detail_lbl = str(o.get("reason") or o.get("incident_title") or "-")
+        for row_obj in unified:
+            ak = str(row_obj.get("_action_kind") or "")
+            if ak == "order":
+                st = str(row_obj.get("status") or "-").upper()
+                if src_filter == "PATCHES & PRS":
+                    continue
+                if src_filter == "NEEDS APPROVAL" and st != "PENDING_APPROVAL":
+                    continue
+                target_lbl = str(row_obj.get("target_key") or row_obj.get("target_name") or "-")
+                why_lbl = str(
+                    row_obj.get("incident_title")
+                    or row_obj.get("why_necessary")
+                    or row_obj.get("reason")
+                    or "-"
+                )
                 if not self._matches_filter(
-                    o.get("id"), o.get("tier"), o.get("status"), o.get("action"), target_lbl, detail_lbl
+                    row_obj.get("id"),
+                    row_obj.get("tier"),
+                    st,
+                    row_obj.get("action"),
+                    target_lbl,
+                    why_lbl,
+                    row_obj.get("incident_rule_id"),
                 ):
                     continue
                 shown.append(row_obj)
-                st = str(o.get("status") or "-").upper()
                 if st == "PENDING_APPROVAL":
                     st_txt, st_style = "● Approve?", f"bold {self._pal.ochre}"
                 elif st in {"DISPATCHED", "RELEASE_PENDING"}:
@@ -3730,34 +3803,152 @@ class WardenRemoteTUI(App[None]):
                     st_txt, st_style = f"✓ {st.title()}", self._pal.emerald
                 else:
                     st_txt, st_style = f"✗ {st.title()}", self._pal.clay
-                tier_lbl = str(o.get("tier") or "contain").replace("tier1_", "K8s ").replace("tier2_", "").replace("tier3_", "Cloud ").replace("control_plane", "Control")
+                tier_lbl = (
+                    str(row_obj.get("tier") or "contain")
+                    .replace("tier1_", "K8s ")
+                    .replace("tier2_", "")
+                    .replace("tier3_", "Cloud ")
+                    .replace("control_plane", "Control")
+                )
                 tbl.add_row(
                     _cell_text(tier_lbl, 12, style=f"bold {self._pal.ink}"),
                     _cell_text(st_txt, 16, style=st_style),
-                    _cell_text(str(o.get("action") or "-"), 24),
+                    _cell_text(str(row_obj.get("action") or "-"), 28),
                     _cell_text(target_lbl, 24),
-                    _cell_text(detail_lbl, 34, style=self._pal.ink_muted),
-                    _cell_text(relative_time(o.get("created_at")), 10, style=self._pal.ink_muted),
+                    _cell_text(why_lbl, 32, style=self._pal.ink_muted),
+                    _cell_text(relative_time(row_obj.get("created_at")), 9, style=self._pal.ink_muted),
                 )
-
-        if src_filter != "CONTAINMENT":
-            for p in self._prs:
-                row_obj = {"_action_kind": "pr", **p}
-                slug = str(p.get("repo_slug") or self._repo_slug_for(p.get("repo_id")))
+            elif ak == "virtual_patch":
+                st = str(row_obj.get("status") or "-").upper()
+                if src_filter == "PATCHES & PRS":
+                    continue
+                if src_filter == "NEEDS APPROVAL" and st not in {"PENDING_APPROVAL", "SHADOW"}:
+                    continue
+                target_lbl = str(
+                    row_obj.get("target_key")
+                    or row_obj.get("target_name")
+                    or row_obj.get("repo_slug")
+                    or "-"
+                )
+                why_lbl = str(row_obj.get("why_necessary") or row_obj.get("summary") or row_obj.get("title") or "-")
                 if not self._matches_filter(
-                    p.get("pr_number"), slug, p.get("branch_name"), p.get("status"), p.get("pr_url")
+                    row_obj.get("id"),
+                    "virtual_patch",
+                    st,
+                    row_obj.get("title"),
+                    row_obj.get("enforcement_target"),
+                    target_lbl,
+                    why_lbl,
                 ):
                     continue
                 shown.append(row_obj)
-                st = str(p.get("status") or "-")
+                if st == "PENDING_APPROVAL":
+                    st_txt, st_style = "● Approve?", f"bold {self._pal.ochre}"
+                elif st == "SHADOW":
+                    st_txt, st_style = "◐ Shadow", self._pal.ochre
+                elif st == "ACTIVE_BLOCK":
+                    st_txt, st_style = "■ Blocking", f"bold {self._pal.clay}"
+                else:
+                    st_txt, st_style = f"✓ {st.replace('_', ' ').title()}", self._pal.emerald
+                tbl.add_row(
+                    _cell_text("Virt Patch", 12, style=f"bold {self._pal.ochre}"),
+                    _cell_text(st_txt, 16, style=st_style),
+                    _cell_text(str(row_obj.get("title") or row_obj.get("rule_id") or "-"), 28),
+                    _cell_text(target_lbl, 24),
+                    _cell_text(why_lbl, 32, style=self._pal.ink_muted),
+                    _cell_text(relative_time(row_obj.get("created_at")), 9, style=self._pal.ink_muted),
+                )
+            elif ak == "fix":
+                if src_filter == "CONTAINMENT":
+                    continue
+                pr_obj = row_obj.get("pull_request") if isinstance(row_obj.get("pull_request"), dict) else None
+                pr_st = str((pr_obj or {}).get("status") or "").upper()
+                rev_st = str(row_obj.get("review_status") or "UNREVIEWED").upper()
+                res_st = str(row_obj.get("resolution_status") or "OPEN").upper()
+                needs_action = res_st == "OPEN" and rev_st in {"UNREVIEWED", "APPROVED"} and pr_st not in {"OPEN", "DRAFT", "MERGED"}
+                if src_filter == "NEEDS APPROVAL" and not needs_action:
+                    continue
+                slug = str(row_obj.get("repo_slug") or self._repo_slug_for(row_obj.get("repo_id")))
+                repo_mode = str(
+                    row_obj.get("repo_auto_pr_mode")
+                    or (self._repos_by_id.get(str(row_obj.get("repo_id") or "")) or {}).get("auto_pr_mode")
+                    or "observe"
+                ).lower()
+                why_lbl = str(
+                    row_obj.get("why_necessary")
+                    or row_obj.get("triage_reasoning")
+                    or row_obj.get("summary")
+                    or row_obj.get("advisory_id")
+                    or "-"
+                )
+                if not self._matches_filter(
+                    row_obj.get("id"),
+                    row_obj.get("severity"),
+                    row_obj.get("validation_status"),
+                    rev_st,
+                    res_st,
+                    slug,
+                    row_obj.get("title"),
+                    row_obj.get("advisory_id"),
+                    why_lbl,
+                    (pr_obj or {}).get("pr_number"),
+                ):
+                    continue
+                shown.append(row_obj)
+                if pr_obj and pr_st in {"OPEN", "DRAFT"}:
+                    st_txt, st_style = f"✓ PR #{pr_obj.get('pr_number', '-')}", self._pal.emerald
+                elif pr_obj and pr_st == "MERGED":
+                    st_txt, st_style = f"✓ Merged #{pr_obj.get('pr_number', '-')}", self._pal.emerald
+                elif rev_st == "REJECTED":
+                    st_txt, st_style = "✗ Rejected", self._pal.ink_muted
+                elif res_st == "CLOSED":
+                    st_txt, st_style = "✓ Closed", self._pal.ink_muted
+                elif rev_st == "APPROVED":
+                    st_txt, st_style = "● Ready for PR", f"bold {self._pal.emerald}"
+                elif repo_mode == "observe":
+                    st_txt, st_style = "○ Proposed", self._pal.ochre
+                else:
+                    st_txt, st_style = "● Approve?", f"bold {self._pal.ochre}"
+                sev_u = str(row_obj.get("severity") or "").upper()
+                type_lbl = f"Patch {sev_u[:4]}" if sev_u else "Code Patch"
+                type_style = self._pal.clay if sev_u == "CRITICAL" else (self._pal.ochre if sev_u == "HIGH" else self._pal.emerald)
+                tbl.add_row(
+                    _cell_text(type_lbl, 12, style=type_style),
+                    _cell_text(st_txt, 16, style=st_style),
+                    _cell_text(str(row_obj.get("title") or "-"), 28),
+                    _cell_text(slug, 24),
+                    _cell_text(why_lbl, 32, style=self._pal.ink_muted),
+                    _cell_text(relative_time(row_obj.get("created_at")), 9, style=self._pal.ink_muted),
+                )
+            else:
+                if src_filter in {"CONTAINMENT", "NEEDS APPROVAL"}:
+                    continue
+                slug = str(row_obj.get("repo_slug") or self._repo_slug_for(row_obj.get("repo_id")))
+                why_lbl = str(
+                    row_obj.get("why_necessary")
+                    or (", ".join(row_obj.get("linked_fix_titles") or []) if row_obj.get("linked_fix_titles") else "")
+                    or row_obj.get("pr_url")
+                    or "-"
+                )
+                if not self._matches_filter(
+                    row_obj.get("pr_number"),
+                    slug,
+                    row_obj.get("branch_name"),
+                    row_obj.get("status"),
+                    row_obj.get("pr_url"),
+                    why_lbl,
+                ):
+                    continue
+                shown.append(row_obj)
+                st = str(row_obj.get("status") or "-")
                 st_style = self._pal.emerald if st.lower() in {"open", "merged"} else self._pal.ink_muted
                 tbl.add_row(
                     _cell_text("GitHub PR", 12, style=self._pal.emerald),
                     _cell_text(st.upper(), 16, style=st_style),
-                    _cell_text(f"PR #{p.get('pr_number', '-')} {p.get('branch_name') or ''}", 24),
+                    _cell_text(f"PR #{row_obj.get('pr_number', '-')} {row_obj.get('branch_name') or ''}", 28),
                     _cell_text(slug, 24),
-                    _cell_text(p.get("pr_url") or "-", 34, style=self._pal.ink_muted),
-                    _cell_text(relative_time(p.get("updated_at") or p.get("created_at")), 10, style=self._pal.ink_muted),
+                    _cell_text(why_lbl, 32, style=self._pal.ink_muted),
+                    _cell_text(relative_time(row_obj.get("updated_at") or row_obj.get("created_at")), 9, style=self._pal.ink_muted),
                 )
 
         self._restore_selection(
@@ -3794,8 +3985,7 @@ class WardenRemoteTUI(App[None]):
             "infra": len(self._infra_targets),
             "advisories": len(self._advisories),
             "triage": triage_badge,
-            "fixes": len(self._fixes),
-            "prs": len(self._action_orders) + len(self._prs),
+            "prs": len(self._build_unified_action_rows()),
         }
         for key, _num, _label in _TAB_META:
             self.query_one(f"#nav-{key}", NavTab).set_state(
@@ -3900,7 +4090,7 @@ class WardenRemoteTUI(App[None]):
             high = c.get("high", sum(1 for a in self._advisories if a.get("severity") == "HIGH"))
             kev_n = c.get("kev", sum(1 for a in self._advisories if a.get("kev_listed")))
             mal_n = c.get("malware", sum(1 for a in self._advisories if a.get("is_malware")))
-            t.append(f"{total} advisories", style=f"bold {pal.ink}")
+            t.append(f"{total} threats", style=f"bold {pal.ink}")
             t.append("  ·  ", style=pal.ink_faint)
             t.append("■ ", style=pal.clay)
             t.append(f"{matched} in stack", style=pal.clay if matched else pal.ink_muted)
@@ -3971,34 +4161,38 @@ class WardenRemoteTUI(App[None]):
             t.append("   ", style=pal.ink_faint)
             t.append("○ ", style=pal.ink_muted)
             t.append(f"{max(0, len(self._repos) - auto_pr_n)} read-only", style=pal.ink_muted)
-        elif tab == "fixes":
-            verified = sum(
-                1 for fx in self._fixes if fx.get("validation_status") in {"TESTS_PASSED", "STATIC_VERIFIED"}
-            )
-            unrev = sum(1 for fx in self._fixes if fx.get("review_status") == "UNREVIEWED")
-            appr = sum(1 for fx in self._fixes if fx.get("review_status") == "APPROVED")
-            t.append(f"{len(self._fixes)} fixes", style=f"bold {pal.ink}")
-            t.append("   ·   ", style=pal.ink_faint)
-            t.append("●●●● ", style=pal.emerald)
-            t.append(f"{verified} verified", style=pal.emerald if verified else pal.ink_muted)
-            t.append("   ", style=pal.ink_faint)
-            t.append("○ ", style=pal.ochre)
-            t.append(f"{unrev} unreviewed", style=pal.ochre if unrev else pal.ink_muted)
-            t.append("   ", style=pal.ink_faint)
-            t.append("● ", style=pal.emerald)
-            t.append(f"{appr} approved", style=pal.ink_muted)
         else:
-            pend_n = sum(1 for o in self._action_orders if str(o.get("status") or "").upper() == "PENDING_APPROVAL")
-            act_n = sum(1 for o in self._action_orders if str(o.get("status") or "").upper() in {"DISPATCHED", "APPLIED", "RELEASE_PENDING"})
-            open_n = sum(1 for p in self._prs if str(p.get("status") or "").lower() == "open")
-            t.append(f"{len(self._action_orders)} containment order(s)", style=f"bold {pal.ink}")
+            pend_ord = sum(
+                1 for o in self._action_orders if str(o.get("status") or "").upper() == "PENDING_APPROVAL"
+            ) + sum(
+                1 for vp in self._action_virtual_patches if str(vp.get("status") or "").upper() == "PENDING_APPROVAL"
+            )
+            act_n = sum(
+                1
+                for o in self._action_orders
+                if str(o.get("status") or "").upper() in {"DISPATCHED", "APPLIED", "RELEASE_PENDING"}
+            ) + sum(
+                1 for vp in self._action_virtual_patches if str(vp.get("status") or "").upper() in {"SHADOW", "ACTIVE_BLOCK"}
+            )
+            open_patches = sum(
+                1
+                for fx in self._fixes
+                if str(fx.get("resolution_status") or "OPEN").upper() == "OPEN"
+                and str(fx.get("review_status") or "").upper() != "REJECTED"
+            )
+            open_n = sum(1 for p in self._prs if str(p.get("status") or "").lower() in {"open", "draft"})
+            total_actions = len(self._build_unified_action_rows())
+            t.append(f"{total_actions} action(s)", style=f"bold {pal.ink}")
             t.append("   ·   ", style=pal.ink_faint)
             t.append("● ", style=pal.ochre)
-            t.append(f"{pend_n} pending approval", style=f"bold {pal.ochre}" if pend_n else pal.ink_muted)
+            t.append(f"{pend_ord} pending approval", style=f"bold {pal.ochre}" if pend_ord else pal.ink_muted)
             t.append("   ", style=pal.ink_faint)
             t.append("■ ", style=pal.clay)
-            t.append(f"{act_n} active", style=pal.clay if act_n else pal.ink_muted)
+            t.append(f"{act_n} active contain/v-patch", style=pal.clay if act_n else pal.ink_muted)
             t.append("   ·   ", style=pal.ink_faint)
+            t.append("○ ", style=pal.emerald)
+            t.append(f"{open_patches} patch(es)", style=pal.emerald if open_patches else pal.ink_muted)
+            t.append("   ", style=pal.ink_faint)
             t.append("● ", style=pal.emerald)
             t.append(f"{open_n} open PR(s)", style=pal.emerald if open_n else pal.ink_muted)
 
@@ -4035,17 +4229,16 @@ class WardenRemoteTUI(App[None]):
             )
             triage_sub = f"{triage_sub} · page {page_no}/{total_pages} ([ / ])"
         actions_sub = (
-            f"filter: {self._actions_source_filter} (g cycle) · containment orders + GitHub PRs"
+            f"filter: {self._actions_source_filter} (g cycle) · containment, virtual patches, code patches & PRs"
             if self._actions_source_filter
-            else "containment orders (F4 approve · F6 release) + GitHub PRs · g source filter"
+            else "containment · virtual patches · verified patches & PRs (F4 approve · F5 PR · F6 release/reject · g filter)"
         )
         titles = {
             "repos": ("■ Connected repositories", ws_sub),
             "infra": ("■ Live infrastructure & runtime shield", "K8s posture · opt-in actuators · air-gap canary · cloud · Tetragon eBPF"),
-            "advisories": ("■ Global threat advisories", "all severities · GHSA, Malware, OSV + CISA KEV"),
+            "advisories": ("■ Global threat feed", "all severities · GHSA, Malware, OSV + CISA KEV"),
             "triage": ("■ Unified triage (runtime + drift + code)", triage_sub),
-            "fixes": ("■ Verified security fixes", "sandbox validated"),
-            "prs": ("■ Outbound actions (Containment + PRs)", actions_sub),
+            "prs": ("■ Unified actions (Containment, Virtual Patches, Fixes & PRs)", actions_sub),
         }
         title, sub = titles[tab]
         if self._filter_query.strip():
@@ -4076,7 +4269,7 @@ class WardenRemoteTUI(App[None]):
             for r in rows:
                 s = str(r.get("source") or "feed").upper()
                 srcs[s] = srcs.get(s, 0) + 1
-            return "  ·  ".join(f"{k} {v}" for k, v in srcs.items()) or "awaiting global advisories"
+            return "  ·  ".join(f"{k} {v}" for k, v in srcs.items()) or "awaiting global threats"
         if tab == "triage":
             stages: dict[str, int] = {}
             for r in rows:
@@ -4094,12 +4287,22 @@ class WardenRemoteTUI(App[None]):
                 m = str(r.get("auto_pr_mode") or "observe")
                 modes[m] = modes.get(m, 0) + 1
             return "  ·  ".join(f"{k} {v}" for k, v in modes.items()) or "no repositories connected"
-        if tab == "fixes":
-            verified = sum(
-                1 for r in rows if r.get("validation_status") in {"TESTS_PASSED", "STATIC_VERIFIED"}
-            )
-            return f"verified {verified} of {len(rows)}" if rows else "no fixes yet"
-        return f"{len(self._action_orders)} order(s) · {len(self._prs)} PR(s)" if rows else "no outbound actions yet"
+        if rows:
+            n_ord = sum(1 for r in rows if r.get("_action_kind") == "order")
+            n_vp = sum(1 for r in rows if r.get("_action_kind") == "virtual_patch")
+            n_fx = sum(1 for r in rows if r.get("_action_kind") == "fix")
+            n_pr = sum(1 for r in rows if r.get("_action_kind") == "pr")
+            parts = []
+            if n_ord:
+                parts.append(f"{n_ord} containment")
+            if n_vp:
+                parts.append(f"{n_vp} virtual patch")
+            if n_fx:
+                parts.append(f"{n_fx} patch(es)")
+            if n_pr:
+                parts.append(f"{n_pr} PR(s)")
+            return "  ·  ".join(parts) or f"{len(rows)} action(s)"
+        return "no proposed or executed actions yet"
 
     def _selected_record(self) -> dict[str, Any] | None:
         tab = self._active_tab
@@ -4124,10 +4327,9 @@ class WardenRemoteTUI(App[None]):
             empty_titles = {
                 "repos": ("■ Repository", "■ Sandbox baseline"),
                 "infra": ("■ Infrastructure target", "■ Live posture & probe evidence"),
-                "advisories": ("■ Advisory", "■ Stack impact & advisory details"),
+                "advisories": ("■ Threat", "■ Stack impact & threat details"),
                 "triage": ("■ Triage entry", "■ Stage-1 decision & verified fix"),
-                "fixes": ("■ Fix summary", "■ Verified patch diff"),
-                "prs": ("■ Outbound action", "■ Execution receipt / linked fix"),
+                "prs": ("■ Action & why necessary", "■ Verification proof, evidence & diff"),
             }
             lt, rt = empty_titles[tab]
             left_card.border_title = lt
@@ -4137,13 +4339,13 @@ class WardenRemoteTUI(App[None]):
             if tab == "infra":
                 empty_msg = "No live infrastructure targets connected yet. Press b to bootstrap Shield or c to connect your own K8s/UpCloud/eBPF infra."
             elif tab == "advisories":
-                empty_msg = "Awaiting global GHSA / OSV threat advisories. Press r to refresh."
+                empty_msg = "Awaiting global GHSA / OSV threat feed. Press r to refresh."
             elif tab == "triage":
                 empty_msg = "No active runtime incidents, triage jobs, or open findings yet. Press F2 to scan a repo or 2 to inspect Infra Shield."
             elif tab == "repos":
                 empty_msg = "No repositories connected yet. Press c or + to connect GitHub repositories."
             else:
-                empty_msg = "Select a row to inspect details, or press r to refresh."
+                empty_msg = "No proposed or executed actions yet. Verified patches, virtual patches, containment orders, and PRs appear here."
             left_body.update(Text(empty_msg, style=self._pal.ink_muted))
             right_body.update(Text("No item selected.", style=self._pal.ink_muted))
             return
@@ -4159,8 +4361,6 @@ class WardenRemoteTUI(App[None]):
                 self._render_triage_details(rec, left_card, right_card, left_body, right_body)
         elif tab == "repos":
             self._render_repo_details(rec, left_card, right_card, left_body, right_body)
-        elif tab == "fixes":
-            self._render_fix_details(rec, left_card, right_card, left_body, right_body)
         else:
             self._render_pr_details(rec, left_card, right_card, left_body, right_body)
 
@@ -4289,7 +4489,7 @@ class WardenRemoteTUI(App[None]):
         if ev.get("manifest_path"):
             _kv_line(lt, "Manifest", str(ev["manifest_path"]), pal=pal)
         if inc.get("linked_fix_id"):
-            _kv_line(lt, "Linked Fix", f"fx_{str(inc['linked_fix_id'])[:8]} (see 5 Fixes)", pal=pal, value_style=pal.emerald)
+            _kv_line(lt, "Linked Fix", f"fx_{str(inc['linked_fix_id'])[:8]} (see 5 Actions)", pal=pal, value_style=pal.emerald)
         _kv_line(lt, "Seen", f"first {relative_time(inc.get('first_seen_at'))} · last {relative_time(inc.get('last_seen_at'))}", pal=pal)
         left_body.update(lt)
 
@@ -4341,7 +4541,7 @@ class WardenRemoteTUI(App[None]):
         ref = str(adv.get("advisory_ref") or adv.get("ghsa_id") or adv.get("cve_id") or adv.get("external_id") or "-")
         matched = adv.get("matched_repos") or []
 
-        left_card.border_title = "■ Advisory"
+        left_card.border_title = "■ Threat"
         left_card.border_subtitle = ref
         lt = Text()
         _kv_line(lt, "Severity", format_severity_chip(adv.get("severity"), on_dark=dark), pal=pal)
@@ -4366,7 +4566,7 @@ class WardenRemoteTUI(App[None]):
         _kv_line(lt, "Updated", relative_time(adv.get("updated_at") or adv.get("published_at")), pal=pal)
         left_body.update(lt)
 
-        right_card.border_title = "■ Stack impact & advisory details"
+        right_card.border_title = "■ Stack impact & threat details"
         right_card.border_subtitle = f"{len(matched)} matched" if matched else "not in stack"
         rt = Text()
         if adv.get("is_malware"):
@@ -4625,38 +4825,6 @@ class WardenRemoteTUI(App[None]):
             )
         right_body.update(rt)
 
-    def _render_fix_details(
-        self,
-        fx: dict[str, Any],
-        left_card: VerticalScroll,
-        right_card: VerticalScroll,
-        left_body: Static,
-        right_body: Static,
-    ) -> None:
-        pal = self._pal
-        dark = self._dark_mode
-        fx_id = str(fx.get("id") or "")
-        left_card.border_title = "■ Fix summary"
-        left_card.border_subtitle = f"fx_{fx_id[:8]}"
-        lt = Text()
-        _kv_line(lt, "Severity", format_severity_chip(fx.get("severity"), on_dark=dark), pal=pal)
-        _kv_line(lt, "Repository", self._repo_slug_for(fx.get("repo_id")), pal=pal, value_style=f"bold {pal.ink}")
-        _kv_line(lt, "Advisory", str(fx.get("advisory_id") or "-"), pal=pal)
-        _kv_line(lt, "Review", format_review_status(fx.get("review_status"), on_dark=dark), pal=pal)
-        _kv_line(lt, "Resolution", str(fx.get("resolution_status") or "-"), pal=pal)
-        if fx.get("summary"):
-            lt.append(f"\n\n{str(fx['summary'])[:240]}", style=pal.ink_muted)
-        left_body.update(lt)
-
-        diff_text = str(fx.get("diff_text") or "")
-        right_card.border_title = "■ Verified patch diff"
-        right_card.border_subtitle = f"{len(diff_text.splitlines())} lines"
-        rt = Text()
-        rt.append_text(format_fix_checklist(fx.get("validation_status"), dark=dark))
-        rt.append("\n\n")
-        rt.append_text(render_unified_diff(diff_text, max_lines=10, light_surface=not dark, dark_tui=dark))
-        right_body.update(rt)
-
     def _render_pr_details(
         self,
         p: dict[str, Any],
@@ -4667,40 +4835,175 @@ class WardenRemoteTUI(App[None]):
     ) -> None:
         pal = self._pal
         dark = self._dark_mode
-        if p.get("_action_kind") == "order":
+        ak = str(p.get("_action_kind") or "pr")
+
+        if ak == "order":
             oid = str(p.get("id") or "")
-            left_card.border_title = "■ Containment order"
+            left_card.border_title = "■ Containment procedure · Why necessary"
             left_card.border_subtitle = f"ord_{oid[:8]}"
             lt = Text()
             _kv_line(lt, "Action", str(p.get("action") or "-"), pal=pal, value_style=f"bold {pal.ink}")
-            _kv_line(lt, "Tier", str(p.get("tier") or "-"), pal=pal)
-            _kv_line(lt, "Status", str(p.get("status") or "-"), pal=pal, value_style=f"bold {pal.ochre}")
-            _kv_line(lt, "Target", str(p.get("target_key") or p.get("target_name") or "-"), pal=pal)
-            _kv_line(lt, "Requested", str(p.get("requested_by") or "-"), pal=pal)
-            if p.get("approved_by"):
-                _kv_line(lt, "Approved By", str(p["approved_by"]), pal=pal)
+            st_u = str(p.get("status") or "-").upper()
+            st_col = pal.ochre if st_u in {"PENDING_APPROVAL", "DISPATCHED", "RELEASE_PENDING"} else (pal.clay if st_u == "APPLIED" else pal.emerald)
+            _kv_line(lt, "Status", st_u, pal=pal, value_style=f"bold {st_col}")
+            tgt_lbl = str(p.get("target_key") or p.get("target_name") or "-")
+            if p.get("target_containment_mode"):
+                tgt_lbl = f"{tgt_lbl} ({p['target_containment_mode']})"
+            _kv_line(lt, "Target", tgt_lbl, pal=pal)
+            if p.get("incident_rule_id") or p.get("incident_root_cause_class"):
+                rule_rc = " · ".join(
+                    x for x in [str(p.get("incident_rule_id") or ""), str(p.get("incident_root_cause_class") or "")] if x
+                )
+                _kv_line(lt, "Trigger", rule_rc, pal=pal, value_style=pal.clay)
             if p.get("ttl_seconds"):
                 _kv_line(lt, "TTL", f"{p['ttl_seconds']}s (expires {relative_time(p.get('expires_at'))})", pal=pal)
-            if p.get("reason"):
-                lt.append(f"\n\n{p['reason']}", style=pal.ink_muted)
-            st_u = str(p.get("status") or "").upper()
+            why_txt = str(
+                p.get("why_necessary")
+                or p.get("incident_triage_reasoning")
+                or p.get("incident_summary")
+                or p.get("reason")
+                or ""
+            ).strip()
+            if why_txt:
+                lt.append("\nWhy this is necessary\n", style=f"bold {pal.ink}")
+                lt.append(f"{why_txt[:380]}\n", style=pal.ink)
+            if p.get("action_impact"):
+                lt.append("\nWhat this will do\n", style=f"bold {pal.emerald}")
+                lt.append(f"{str(p['action_impact'])[:240]}\n", style=pal.ink_muted)
+            if p.get("reversibility"):
+                lt.append(f"Undo: {str(p['reversibility'])[:180]}\n", style=pal.ink_muted)
             if st_u == "PENDING_APPROVAL":
-                lt.append("\n\nPress F4 / a to approve & execute, or F6 / x to cancel.", style=f"bold {pal.ochre}")
+                lt.append("\nPress F4 / a to approve & execute, F3 for full reasoning, or F6 / x to cancel.", style=f"bold {pal.ochre}")
             elif st_u in {"DISPATCHED", "APPLIED"}:
-                lt.append("\n\nPress F6 / x to release & reverse this containment.", style=f"bold {pal.emerald}")
+                lt.append("\nPress F6 / x to release & reverse this containment (F3 for full receipt).", style=f"bold {pal.emerald}")
             left_body.update(lt)
 
-            right_card.border_title = "■ Parameters & execution receipt"
+            right_card.border_title = "■ Evidence, runbook & execution receipt"
             right_card.border_subtitle = str(p.get("incident_rule_id") or "")
             rt = Text()
-            rt.append("Parameters\n", style=f"bold {pal.ink}")
-            rt.append(json.dumps(p.get("params") or {}, indent=2)[:600] + "\n\n", style=pal.ink_muted)
-            rt.append("Execution Receipt\n", style=f"bold {pal.ink}")
-            rt.append(json.dumps(p.get("result") or {}, indent=2)[:800], style=pal.ink_muted)
+            if p.get("incident_title"):
+                rt.append(f"{p['incident_title']}\n", style=f"bold {pal.ink}")
+            ev = p.get("incident_evidence") if isinstance(p.get("incident_evidence"), dict) else {}
+            if ev:
+                rt.append("\nTriggering Evidence\n", style=f"bold {pal.ink}")
+                rt.append(json.dumps(ev, indent=2)[:420] + "\n", style=pal.ink_muted)
+            if p.get("incident_operator_runbook"):
+                rt.append("\nRunbook\n", style=f"bold {pal.emerald}")
+                rt.append(str(p["incident_operator_runbook"])[:360] + "\n", style=pal.ink_muted)
+            if p.get("params"):
+                rt.append("\nParameters\n", style=f"bold {pal.ink}")
+                rt.append(json.dumps(p["params"], indent=2)[:320] + "\n", style=pal.ink_muted)
+            if p.get("result"):
+                rt.append("\nExecution / Self-Heal Receipt\n", style=f"bold {pal.ink}")
+                rt.append(json.dumps(p["result"], indent=2)[:450], style=pal.ink_muted)
             right_body.update(rt)
             return
 
-        left_card.border_title = "■ Auto-PR pull request"
+        if ak == "virtual_patch":
+            vid = str(p.get("id") or "")
+            left_card.border_title = "■ Virtual patch · Why necessary"
+            left_card.border_subtitle = f"vp_{vid[:8]}"
+            lt = Text()
+            _kv_line(lt, "Title", str(p.get("title") or "-"), pal=pal, value_style=f"bold {pal.ink}")
+            st_u = str(p.get("status") or "-").upper()
+            _kv_line(lt, "Status", st_u, pal=pal, value_style=f"bold {pal.ochre if st_u in {'PENDING_APPROVAL', 'SHADOW'} else pal.clay}")
+            _kv_line(lt, "Plane", str(p.get("enforcement_target") or "-"), pal=pal)
+            _kv_line(lt, "Target", str(p.get("target_key") or p.get("target_name") or p.get("repo_slug") or "-"), pal=pal)
+            why_txt = str(p.get("why_necessary") or p.get("summary") or "").strip()
+            if why_txt:
+                lt.append("\nWhy this is necessary\n", style=f"bold {pal.ink}")
+                lt.append(f"{why_txt[:380]}\n", style=pal.ink)
+            if p.get("action_impact"):
+                lt.append("\nWhat this does\n", style=f"bold {pal.emerald}")
+                lt.append(f"{str(p['action_impact'])[:260]}\n", style=pal.ink_muted)
+            if st_u == "PENDING_APPROVAL":
+                lt.append("\nPress F4 / a to start Shadow validation, or F6 / x to retire.", style=f"bold {pal.ochre}")
+            elif st_u == "SHADOW":
+                lt.append("\nPress F4 / a to promote to ACTIVE_BLOCK, or F6 / x to retire.", style=f"bold {pal.ochre}")
+            elif st_u == "ACTIVE_BLOCK":
+                lt.append("\nPress F6 / x to retire this virtual patch immediately.", style=f"bold {pal.emerald}")
+            left_body.update(lt)
+
+            right_card.border_title = "■ Telemetry & surgical rule spec"
+            right_card.border_subtitle = str(p.get("rule_id") or "")
+            rt = Text()
+            _kv_line(
+                rt,
+                "Shadow",
+                f"{p.get('shadow_requests_total', 0)} reqs · {p.get('shadow_matched_benign', 0)} benign · {p.get('shadow_matched_exploit', 0)} exploit",
+                pal=pal,
+            )
+            _kv_line(
+                rt,
+                "Blocking",
+                f"{p.get('block_matched_count', 0)} blocked / {p.get('block_requests_total', 0)} reqs · {p.get('block_5xx_count', 0)} 5xx",
+                pal=pal,
+            )
+            if p.get("reversibility"):
+                rt.append(f"\n{p['reversibility']}\n", style=pal.ink_muted)
+            rt.append("\nRule Spec\n", style=f"bold {pal.ink}")
+            rt.append(json.dumps(p.get("spec") or {}, indent=2)[:650], style=pal.ink_muted)
+            right_body.update(rt)
+            return
+
+        if ak == "fix":
+            fx_id = str(p.get("id") or "")
+            slug = str(p.get("repo_slug") or self._repo_slug_for(p.get("repo_id")))
+            repo_mode = str(
+                p.get("repo_auto_pr_mode")
+                or (self._repos_by_id.get(str(p.get("repo_id") or "")) or {}).get("auto_pr_mode")
+                or "observe"
+            )
+            pr_obj = p.get("pull_request") if isinstance(p.get("pull_request"), dict) else None
+            left_card.border_title = "■ Remediation patch · Why necessary"
+            left_card.border_subtitle = f"fx_{fx_id[:8]}"
+            lt = Text()
+            _kv_line(lt, "Severity", format_severity_chip(p.get("severity"), on_dark=dark), pal=pal)
+            _kv_line(lt, "Repository", f"{slug}  (policy: {repo_mode})", pal=pal, value_style=f"bold {pal.ink}")
+            ref_parts = [x for x in [str(p.get("advisory_id") or ""), str(p.get("cwe_id") or "")] if x]
+            if ref_parts:
+                _kv_line(lt, "Finding", " · ".join(ref_parts), pal=pal)
+            if p.get("file_path"):
+                loc = f"{p['file_path']}:{p['line_number']}" if p.get("line_number") else str(p["file_path"])
+                _kv_line(lt, "Location", loc, pal=pal)
+            _kv_line(lt, "Review", format_review_status(p.get("review_status"), on_dark=dark), pal=pal)
+            if pr_obj:
+                _kv_line(
+                    lt,
+                    "Pull Request",
+                    f"#{pr_obj.get('pr_number', '-')} ({pr_obj.get('status', '-')}) {pr_obj.get('pr_url', '')}",
+                    pal=pal,
+                    value_style=pal.emerald,
+                )
+            why_txt = str(
+                p.get("why_necessary")
+                or p.get("triage_reasoning")
+                or p.get("finding_description")
+                or p.get("summary")
+                or ""
+            ).strip()
+            if why_txt:
+                lt.append("\nWhy this fix is necessary\n", style=f"bold {pal.ink}")
+                lt.append(f"{why_txt[:420]}\n", style=pal.ink)
+            if p.get("action_impact"):
+                lt.append(f"\n{str(p['action_impact'])[:220]}\n", style=pal.ink_muted)
+            if not pr_obj or str(pr_obj.get("status") or "").upper() == "CLOSED":
+                lt.append("\nPress F4 / a to approve, F5 / o to open PR, F6 / x to reject, or F3 for full view.", style=f"bold {pal.ochre}")
+            left_body.update(lt)
+
+            diff_text = str(p.get("diff_text") or "")
+            right_card.border_title = "■ Verification proof & patch diff"
+            right_card.border_subtitle = f"{len(diff_text.splitlines())} lines"
+            rt = Text()
+            rt.append_text(format_fix_checklist(p.get("validation_status"), dark=dark))
+            if p.get("validation_summary"):
+                rt.append(f"\n{p['validation_summary']}", style=pal.ink_muted)
+            rt.append("\n\n")
+            rt.append_text(render_unified_diff(diff_text, max_lines=10, light_surface=not dark, dark_tui=dark))
+            right_body.update(rt)
+            return
+
+        left_card.border_title = "■ GitHub Pull Request · Why opened"
         left_card.border_subtitle = f"PR #{p.get('pr_number', '-')}"
         lt = Text()
         _kv_line(lt, "Repository", str(p.get("repo_slug") or self._repo_slug_for(p.get("repo_id"))), pal=pal, value_style=f"bold {pal.ink}")
@@ -4708,6 +5011,9 @@ class WardenRemoteTUI(App[None]):
         _kv_line(lt, "Branch", str(p.get("branch_name") or "-"), pal=pal)
         _kv_line(lt, "Status", str(p.get("status") or "-"), pal=pal)
         _kv_line(lt, "URL", str(p.get("pr_url") or "-"), pal=pal)
+        if p.get("why_necessary"):
+            lt.append("\nWhy this PR was opened\n", style=f"bold {pal.ink}")
+            lt.append(str(p["why_necessary"])[:380], style=pal.ink)
         left_body.update(lt)
 
         fx = self._fixes_by_id.get(str(p.get("fix_id") or ""))
@@ -4717,6 +5023,8 @@ class WardenRemoteTUI(App[None]):
             rt = Text()
             rt.append(f"{fx.get('title') or '-'}\n", style=f"bold {pal.ink}")
             rt.append_text(format_fix_checklist(fx.get("validation_status"), dark=dark))
+            if fx.get("validation_summary"):
+                rt.append(f"\n{fx['validation_summary']}", style=pal.ink_muted)
             rt.append("\n\n")
             rt.append_text(render_unified_diff(fx.get("diff_text"), max_lines=8, light_surface=not dark, dark_tui=dark))
             right_body.update(rt)
@@ -4729,6 +5037,8 @@ class WardenRemoteTUI(App[None]):
     # ------------------------------------------------------------------
 
     def switch_tab(self, tab_key: str) -> None:
+        if tab_key == "fixes":
+            tab_key = "prs"
         if tab_key not in _TAB_TABLE_IDS:
             return
         self._active_tab = tab_key
@@ -4758,21 +5068,23 @@ class WardenRemoteTUI(App[None]):
         self.switch_tab("triage")
 
     def action_tab_fixes(self) -> None:
-        self.switch_tab("fixes")
+        self.switch_tab("prs")
 
     def action_tab_prs(self) -> None:
         self.switch_tab("prs")
 
     def action_cycle_triage_source(self) -> None:
         if self._active_tab == "prs":
-            order_a: tuple[str | None, ...] = (None, "CONTAINMENT", "PRS")
+            order_a: tuple[str | None, ...] = (None, "NEEDS APPROVAL", "CONTAINMENT", "PATCHES & PRS")
             idx_a = order_a.index(self._actions_source_filter) if self._actions_source_filter in order_a else 0
             self._actions_source_filter = order_a[(idx_a + 1) % len(order_a)]
             self._render_prs_table()
             self._sync_action_bar_for_tab()
             self._update_table_chrome()
             self._render_detail_panes()
-            self._set_toast(f"● Actions filter: {self._actions_source_filter or 'ALL (CONTAINMENT + PRS)'}")
+            self._set_toast(
+                f"● Actions filter: {self._actions_source_filter or 'ALL (CONTAINMENT + VIRTUAL PATCHES + FIXES + PRS)'}"
+            )
             return
         if self._active_tab != "triage":
             return
@@ -4900,7 +5212,6 @@ class WardenRemoteTUI(App[None]):
         self._render_infra_table()
         self._render_advisories_table()
         self._render_triage_table()
-        self._render_fixes_table()
         self._render_prs_table()
         self._render_summary_ribbon()
         self._update_table_chrome()
@@ -4935,11 +5246,11 @@ class WardenRemoteTUI(App[None]):
         rec = self._selected_record()
         if not rec:
             return None
-        if self._active_tab == "fixes":
-            return rec
         if self._active_tab == "triage":
             return self._resolve_fix_for_triage_item(rec)
         if self._active_tab == "prs":
+            if rec.get("_action_kind") == "fix":
+                return rec
             fx_id = str(rec.get("fix_id") or "")
             return self._fixes_by_id.get(fx_id) if fx_id else None
         return None
@@ -5005,9 +5316,9 @@ class WardenRemoteTUI(App[None]):
                         style=pal.ink,
                     )
             if rec.get("summary"):
-                body.append("\n\nAdvisory Summary\n", style=f"bold {pal.ink}")
+                body.append("\n\nThreat Summary\n", style=f"bold {pal.ink}")
                 body.append(str(rec["summary"]), style=pal.ink_muted)
-            return f"Advisory · {ref}", str(rec.get("cve_id") or rec.get("ghsa_id") or ref), body
+            return f"Threat · {ref}", str(rec.get("cve_id") or rec.get("ghsa_id") or ref), body
 
         if tab == "triage" and rec.get("_kind") == "incident":
             _kv_line(body, "State", format_incident_state(rec.get("status"), on_dark=dark), pal=pal)
@@ -5098,20 +5409,79 @@ class WardenRemoteTUI(App[None]):
                 body.append(json.dumps(rec["outcome"], indent=2), style=pal.ink_muted)
             return title, subtitle, body
 
-        if tab == "fixes":
+        if tab == "prs" and rec.get("_action_kind") == "fix":
+            slug = str(rec.get("repo_slug") or self._repo_slug_for(rec.get("repo_id")))
             _kv_line(body, "Title", str(rec.get("title") or "-"), pal=pal, value_style=f"bold {pal.ink}")
             _kv_line(body, "Severity", format_severity_chip(rec.get("severity"), on_dark=dark), pal=pal)
-            _kv_line(body, "Repository", self._repo_slug_for(rec.get("repo_id")), pal=pal)
+            _kv_line(body, "Repository", f"{slug}  (policy: {rec.get('repo_auto_pr_mode') or 'observe'})", pal=pal)
+            if rec.get("advisory_id") or rec.get("cwe_id"):
+                _kv_line(
+                    body,
+                    "Finding",
+                    " · ".join(x for x in [str(rec.get("advisory_id") or ""), str(rec.get("cwe_id") or "")] if x),
+                    pal=pal,
+                )
+            if rec.get("file_path"):
+                loc = f"{rec['file_path']}:{rec['line_number']}" if rec.get("line_number") else str(rec["file_path"])
+                _kv_line(body, "Location", loc, pal=pal)
             _kv_line(body, "Review", format_review_status(rec.get("review_status"), on_dark=dark), pal=pal)
             _kv_line(body, "Resolution", str(rec.get("resolution_status") or "-"), pal=pal)
-            body.append("\n\n")
+            pr_obj = rec.get("pull_request") if isinstance(rec.get("pull_request"), dict) else None
+            if pr_obj:
+                _kv_line(
+                    body,
+                    "Pull Request",
+                    f"#{pr_obj.get('pr_number', '-')} ({pr_obj.get('status', '-')}) {pr_obj.get('pr_url', '')}",
+                    pal=pal,
+                    value_style=pal.emerald,
+                )
+            why_txt = str(
+                rec.get("why_necessary")
+                or rec.get("triage_reasoning")
+                or rec.get("finding_description")
+                or rec.get("summary")
+                or ""
+            ).strip()
+            if why_txt:
+                body.append("\n\nWhy This Fix Is Necessary\n", style=f"bold {pal.ink}")
+                body.append(why_txt, style=pal.ink)
+            if rec.get("action_impact"):
+                body.append("\n\nWhat This Action Does\n", style=f"bold {pal.emerald}")
+                body.append(str(rec["action_impact"]), style=pal.ink_muted)
+            body.append("\n\nVerification Proof\n", style=f"bold {pal.ink}")
             body.append_text(format_fix_checklist(rec.get("validation_status"), dark=dark))
-            if rec.get("summary"):
-                body.append("\n\nSummary\n", style=f"bold {pal.ink}")
-                body.append(str(rec["summary"]), style=pal.ink_muted)
+            if rec.get("validation_summary"):
+                body.append(f"\n{rec['validation_summary']}", style=pal.ink_muted)
             body.append("\n\nFull Patch Diff\n", style=f"bold {pal.ink}")
             body.append_text(render_unified_diff(rec.get("diff_text"), max_lines=None, light_surface=not dark, dark_tui=dark))
-            return "Verified Fix", str(rec.get("id") or ""), body
+            return "Remediation Patch", str(rec.get("id") or ""), body
+
+        if tab == "prs" and rec.get("_action_kind") == "virtual_patch":
+            st = str(rec.get("status") or "-")
+            _kv_line(body, "Title", str(rec.get("title") or "-"), pal=pal, value_style=f"bold {pal.ink}")
+            _kv_line(body, "Status", st, pal=pal, value_style=f"bold {pal.ochre if st in {'PENDING_APPROVAL', 'SHADOW'} else pal.clay}")
+            _kv_line(body, "Plane", str(rec.get("enforcement_target") or "-"), pal=pal)
+            _kv_line(body, "Target", str(rec.get("target_name") or rec.get("target_key") or rec.get("repo_slug") or "-"), pal=pal)
+            if rec.get("why_necessary") or rec.get("summary"):
+                body.append("\n\nWhy This Virtual Patch Is Necessary\n", style=f"bold {pal.ink}")
+                body.append(str(rec.get("why_necessary") or rec.get("summary") or ""), style=pal.ink)
+            if rec.get("action_impact"):
+                body.append("\n\nWhat This Procedure Does\n", style=f"bold {pal.emerald}")
+                body.append(str(rec["action_impact"]), style=pal.ink)
+            if rec.get("reversibility"):
+                body.append(f"\nReversibility: {rec['reversibility']}", style=pal.ink_muted)
+            body.append("\n\nTelemetry\n", style=f"bold {pal.ink}")
+            body.append(
+                f"Shadow: {rec.get('shadow_requests_total', 0)} reqs "
+                f"({rec.get('shadow_matched_benign', 0)} benign, {rec.get('shadow_matched_exploit', 0)} exploit)\n"
+                f"Block: {rec.get('block_matched_count', 0)} blocked / {rec.get('block_requests_total', 0)} reqs "
+                f"({rec.get('block_5xx_count', 0)} 5xx)",
+                style=pal.ink_muted,
+            )
+            if rec.get("spec"):
+                body.append("\n\nRule Spec\n", style=f"bold {pal.ink}")
+                body.append(json.dumps(rec["spec"], indent=2), style=pal.ink_muted)
+            return f"Virtual Patch · {rec.get('enforcement_target') or '-'}", str(rec.get("id") or ""), body
 
         if tab == "prs" and rec.get("_action_kind") == "order":
             st = str(rec.get("status") or "-")
@@ -5125,15 +5495,35 @@ class WardenRemoteTUI(App[None]):
             _kv_line(body, "Action", str(rec.get("action") or "-"), pal=pal, value_style=f"bold {pal.ink}")
             _kv_line(body, "Target", str(rec.get("target_name") or rec.get("target_key") or "-"), pal=pal)
             if rec.get("incident_id"):
-                _kv_line(body, "Incident", str(rec["incident_id"]), pal=pal)
+                _kv_line(body, "Incident", f"{rec['incident_id']} ({rec.get('incident_rule_id') or '-'})", pal=pal)
+            if rec.get("incident_root_cause_class"):
+                _kv_line(body, "Root Cause", str(rec["incident_root_cause_class"]), pal=pal, value_style=pal.clay)
             _kv_line(body, "Requested By", str(rec.get("requested_by") or "-"), pal=pal)
             if rec.get("approved_by"):
                 _kv_line(body, "Approved By", str(rec["approved_by"]), pal=pal)
             if rec.get("ttl_seconds"):
                 _kv_line(body, "TTL", f"{rec['ttl_seconds']}s (expires: {rec.get('expires_at') or '-'})", pal=pal)
-            if rec.get("reason"):
-                body.append("\n\nReason\n", style=f"bold {pal.ink}")
-                body.append(str(rec["reason"]), style=pal.ink)
+            why_txt = str(
+                rec.get("why_necessary")
+                or rec.get("incident_triage_reasoning")
+                or rec.get("incident_summary")
+                or rec.get("reason")
+                or ""
+            ).strip()
+            if why_txt:
+                body.append("\n\nWhy This Procedure Is Necessary\n", style=f"bold {pal.ink}")
+                body.append(why_txt, style=pal.ink)
+            if rec.get("action_impact"):
+                body.append("\n\nWhat This Procedure Does\n", style=f"bold {pal.emerald}")
+                body.append(str(rec["action_impact"]), style=pal.ink)
+            if rec.get("reversibility"):
+                body.append(f"\nReversibility: {rec['reversibility']}", style=pal.ink_muted)
+            if rec.get("incident_operator_runbook"):
+                body.append("\n\nOperator Runbook\n", style=f"bold {pal.emerald}")
+                body.append(str(rec["incident_operator_runbook"]), style=pal.ink)
+            if rec.get("incident_evidence"):
+                body.append("\n\nTriggering Evidence\n", style=f"bold {pal.ink}")
+                body.append(json.dumps(rec["incident_evidence"], indent=2), style=pal.ink_muted)
             if rec.get("params"):
                 body.append("\n\nParameters\n", style=f"bold {pal.ink}")
                 body.append(json.dumps(rec["params"], indent=2), style=pal.ink_muted)
@@ -5209,6 +5599,18 @@ class WardenRemoteTUI(App[None]):
             self._set_toast(f"Approving containment order {oid[:8]}…")
             self.run_worker(self._do_approve_order(oid))
             return
+        if self._active_tab == "prs" and rec and rec.get("_action_kind") == "virtual_patch" and rec.get("id"):
+            vid = str(rec["id"])
+            st_u = str(rec.get("status") or "").upper()
+            if st_u == "PENDING_APPROVAL":
+                self._set_toast(f"Starting shadow validation for virtual patch {vid[:8]}…")
+                self.run_worker(self._do_virtual_patch_action(vid, "shadow"))
+            elif st_u == "SHADOW":
+                self._set_toast(f"Promoting virtual patch {vid[:8]} to ACTIVE_BLOCK…")
+                self.run_worker(self._do_virtual_patch_action(vid, "promote"))
+            else:
+                self._set_toast(f"Virtual patch {vid[:8]} is already {st_u}.", error=True)
+            return
         if self._active_tab == "triage" and rec and rec.get("_kind") == "incident" and rec.get("id"):
             inc_id = str(rec["id"])
             tid = str(rec.get("target_id") or "")
@@ -5265,12 +5667,28 @@ class WardenRemoteTUI(App[None]):
         except Exception as exc:
             self._set_toast(f"✗ Release order failed: {exc}", error=True)
 
+    async def _do_virtual_patch_action(self, patch_id: str, action: str) -> None:
+        try:
+            res = await asyncio.to_thread(
+                self.api.request, "POST", f"/v1/virtual-patches/{patch_id}/{action}", json_body={}
+            )
+            vp = res.get("virtual_patch") or {}
+            self._set_toast(f"✓ Virtual patch {patch_id[:8]} -> {vp.get('status', action.upper())}")
+            self.action_refresh()
+        except Exception as exc:
+            self._set_toast(f"✗ Virtual patch {action} failed: {exc}", error=True)
+
     def action_reject_selected(self) -> None:
         rec = self._selected_record()
         if self._active_tab == "prs" and rec and rec.get("_action_kind") == "order" and rec.get("id"):
             oid = str(rec["id"])
             self._set_toast(f"Releasing / cancelling order {oid[:8]}…")
             self.run_worker(self._do_release_order(oid))
+            return
+        if self._active_tab == "prs" and rec and rec.get("_action_kind") == "virtual_patch" and rec.get("id"):
+            vid = str(rec["id"])
+            self._set_toast(f"Retiring virtual patch {vid[:8]}…")
+            self.run_worker(self._do_virtual_patch_action(vid, "retire"))
             return
         if self._active_tab == "triage" and rec and rec.get("_kind") == "incident" and rec.get("id"):
             inc_id = str(rec["id"])
