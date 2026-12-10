@@ -2723,7 +2723,9 @@ class WardenRemoteTUI(App[None]):
             yield ActionChip("F2", "Scan", "scan_selected", id="chip-scan")
             yield ActionChip("F3", "Detail", "show_detail", id="chip-detail")
             yield ActionChip("F4", "Approve", "approve_selected", id="chip-approve")
+            yield ActionChip("F4", "Approve & Open PR", "approve_selected", primary=True, id="chip-approve-open-pr")
             yield ActionChip("F5", "Open PR", "open_pr_selected", primary=True, id="chip-open-pr")
+            yield ActionChip("F5", "View PR", "open_pr_selected", id="chip-open-github")
             yield ActionChip("F6", "Reject", "reject_selected", id="chip-reject")
             yield ActionChip("F2", "Triage", "scan_selected", id="chip-inc-triage")
             yield ActionChip("F4", "Contain", "approve_selected", id="chip-inc-contain")
@@ -2778,7 +2780,18 @@ class WardenRemoteTUI(App[None]):
                 if st_u in {"PENDING_APPROVAL", "SHADOW", "ACTIVE_BLOCK"}:
                     actions_chips.add("chip-inc-release")
             elif ak == "fix":
-                actions_chips |= {"chip-approve", "chip-open-pr", "chip-reject"}
+                pr_obj = act_rec.get("pull_request") if isinstance(act_rec.get("pull_request"), dict) else None
+                pr_st = str((pr_obj or {}).get("status") or "").upper()
+                res_st = str(act_rec.get("resolution_status") or "OPEN").upper()
+                rev_st = str(act_rec.get("review_status") or "UNREVIEWED").upper()
+                has_active_pr = res_st in {"PR_OPEN", "MERGED"} or pr_st in {"OPEN", "DRAFT", "MERGED"}
+                if has_active_pr:
+                    actions_chips.add("chip-open-github")
+                elif res_st != "CLOSED" and rev_st != "REJECTED":
+                    actions_chips |= {"chip-approve-open-pr", "chip-reject"}
+            elif ak == "pr":
+                if act_rec.get("pr_url"):
+                    actions_chips.add("chip-open-github")
 
         visible_by_tab: dict[str, set[str]] = {
             "repos": {"chip-connect", "chip-remove", "chip-scan", "chip-sarif", "chip-privacy", "chip-filter", "chip-help", "chip-quit"},
@@ -3895,16 +3908,22 @@ class WardenRemoteTUI(App[None]):
                 ):
                     continue
                 shown.append(row_obj)
+                val_st = str(row_obj.get("validation_status") or "").upper()
                 if pr_obj and pr_st in {"OPEN", "DRAFT"}:
                     st_txt, st_style = f"✓ PR #{pr_obj.get('pr_number', '-')}", self._pal.emerald
-                elif pr_obj and pr_st == "MERGED":
-                    st_txt, st_style = f"✓ Merged #{pr_obj.get('pr_number', '-')}", self._pal.emerald
+                elif res_st == "PR_OPEN":
+                    st_txt, st_style = "✓ PR Open", self._pal.emerald
+                elif (pr_obj and pr_st == "MERGED") or res_st == "MERGED":
+                    pr_num = pr_obj.get("pr_number", "-") if pr_obj else "-"
+                    st_txt, st_style = f"✓ Merged #{pr_num}", self._pal.emerald
                 elif rev_st == "REJECTED":
                     st_txt, st_style = "✗ Rejected", self._pal.ink_muted
                 elif res_st == "CLOSED":
                     st_txt, st_style = "✓ Closed", self._pal.ink_muted
                 elif rev_st == "APPROVED":
                     st_txt, st_style = "● Ready for PR", f"bold {self._pal.emerald}"
+                elif val_st in {"PENDING", "DIFF_APPLIES"}:
+                    st_txt, st_style = "▲ Manual check", f"bold {self._pal.ochre}"
                 elif repo_mode == "observe":
                     st_txt, st_style = "○ Proposed", self._pal.ochre
                 else:
@@ -4987,8 +5006,28 @@ class WardenRemoteTUI(App[None]):
                 lt.append(f"{why_txt[:420]}\n", style=pal.ink)
             if p.get("action_impact"):
                 lt.append(f"\n{str(p['action_impact'])[:220]}\n", style=pal.ink_muted)
-            if not pr_obj or str(pr_obj.get("status") or "").upper() == "CLOSED":
-                lt.append("\nPress F4 / a to approve, F5 / o to open PR, F6 / x to reject, or F3 for full view.", style=f"bold {pal.ochre}")
+            res_st = str(p.get("resolution_status") or "OPEN").upper()
+            rev_st = str(p.get("review_status") or "UNREVIEWED").upper()
+            val_st = str(p.get("validation_status") or "").upper()
+            pr_st = str((pr_obj or {}).get("status") or "").upper()
+            has_active_pr = res_st in {"PR_OPEN", "MERGED"} or pr_st in {"OPEN", "DRAFT", "MERGED"}
+            if has_active_pr:
+                pr_lbl = f"PR #{pr_obj.get('pr_number')}" if pr_obj and pr_obj.get("pr_number") else "Pull request"
+                lt.append(
+                    f"\n{pr_lbl} is open on GitHub — review and merge there (Warden never auto-merges). Press F5 / o to view PR or F3 for full view.",
+                    style=f"bold {pal.emerald}",
+                )
+            elif res_st != "CLOSED" and rev_st != "REJECTED":
+                if val_st in {"PENDING", "DIFF_APPLIES"}:
+                    lt.append(
+                        "\nHeld from Auto-PR because sandbox verification was incomplete — inspect diff, then press F4 / a to Approve & Open PR, F6 / x to Reject, or F3 for full view.",
+                        style=f"bold {pal.ochre}",
+                    )
+                else:
+                    lt.append(
+                        "\nPress F4 / a to Approve & Open PR, F6 / x to Reject, or F3 for full view.",
+                        style=f"bold {pal.ochre}",
+                    )
             left_body.update(lt)
 
             diff_text = str(p.get("diff_text") or "")
@@ -5628,6 +5667,20 @@ class WardenRemoteTUI(App[None]):
         if not fx or not fx.get("id"):
             self._set_toast("No verified fix associated with selected row.", error=True)
             return
+        if self._active_tab == "prs":
+            pr_obj = fx.get("pull_request") if isinstance(fx.get("pull_request"), dict) else None
+            pr_st = str((pr_obj or {}).get("status") or "").upper()
+            res_st = str(fx.get("resolution_status") or "OPEN").upper()
+            rev_st = str(fx.get("review_status") or "UNREVIEWED").upper()
+            if res_st in {"PR_OPEN", "MERGED"} or pr_st in {"OPEN", "DRAFT", "MERGED"}:
+                self._set_toast("PR is already open on GitHub — review & merge on GitHub (Warden never auto-merges).")
+                return
+            if res_st == "CLOSED" or rev_st == "REJECTED":
+                self._set_toast(f"Fix {str(fx['id'])[:8]} is already {res_st if res_st == 'CLOSED' else rev_st}.", error=True)
+                return
+            self._set_toast(f"Approving & opening PR for fix {str(fx['id'])[:8]}…")
+            self.run_worker(self._do_approve_and_open_pr(fx))
+            return
         self._set_toast(f"Approving fix {str(fx['id'])[:8]}…")
         self.run_worker(self._do_review(str(fx["id"]), "APPROVED"))
 
@@ -5728,6 +5781,37 @@ class WardenRemoteTUI(App[None]):
         except Exception as exc:
             self._set_toast(f"✗ Review failed: {exc}", error=True)
 
+    async def _do_approve_and_open_pr(self, fx: dict[str, Any]) -> None:
+        fix_id = str(fx.get("id") or "")
+        repo_id = str(fx.get("repo_id") or "")
+        repo_obj = self._repos_by_id.get(repo_id) or {}
+        has_rollout_app = bool(repo_obj.get("rollout_installation_id"))
+        try:
+            await asyncio.to_thread(
+                self.api.request,
+                "POST",
+                f"/v1/fixes/{fix_id}/review",
+                json_body={"review_status": "APPROVED", "notes": ""},
+            )
+            if not has_rollout_app:
+                self._set_toast(
+                    f"✓ Fix {fix_id[:8]} approved — connect GitHub Auto-PR app on 1 Repos to open PR."
+                )
+                self.action_refresh()
+                return
+            res = await asyncio.to_thread(
+                self.api.request,
+                "POST",
+                f"/v1/fixes/{fix_id}/open-pr",
+                json_body={"dry_run": False},
+            )
+            result = res.get("result") or {}
+            pr_url = result.get("pr_url") or result.get("branch_name") or fix_id[:8]
+            self._set_toast(f"✓ Approved & opened PR: {pr_url}")
+            self.action_refresh()
+        except Exception as exc:
+            self._set_toast(f"✗ Approve & Open PR failed: {exc}", error=True)
+
     def action_open_pr_selected(self) -> None:
         rec = self._selected_record()
         if self._active_tab == "triage" and rec and rec.get("_kind") == "incident" and rec.get("id"):
@@ -5735,6 +5819,27 @@ class WardenRemoteTUI(App[None]):
             self._set_toast(f"Queuing Phase 4 hardening remediation for {inc_id[:8]}…")
             self.run_worker(self._do_remediate_incident(inc_id))
             return
+        if self._active_tab == "prs" and rec:
+            pr_url = ""
+            if rec.get("_action_kind") == "pr":
+                pr_url = str(rec.get("pr_url") or "").strip()
+            elif rec.get("_action_kind") == "fix":
+                pr_obj = rec.get("pull_request") if isinstance(rec.get("pull_request"), dict) else None
+                pr_st = str((pr_obj or {}).get("status") or "").upper()
+                res_st = str(rec.get("resolution_status") or "").upper()
+                if res_st in {"PR_OPEN", "MERGED"} or pr_st in {"OPEN", "DRAFT", "MERGED"}:
+                    pr_url = str((pr_obj or {}).get("pr_url") or rec.get("pr_url") or "").strip()
+                    if not pr_url:
+                        self._set_toast("PR is already open on GitHub — review & merge directly on GitHub.")
+                        return
+            if pr_url:
+                if pr_url.startswith("https://"):
+                    try:
+                        webbrowser.open(pr_url)
+                    except Exception:
+                        pass
+                self._set_toast(f"● GitHub PR: {pr_url}")
+                return
         fx = self._resolve_selected_fix()
         if not fx or not fx.get("id"):
             self._set_toast("No verified fix associated with selected row.", error=True)
