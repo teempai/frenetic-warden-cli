@@ -1,6 +1,6 @@
 # Frenetic Warden CLI
 
-Thin stateless CLI and interactive 6-tab remote TUI for **Frenetic Warden** (`https://api.freneticsecurity.com`).
+Thin stateless CLI and interactive 4-tab remote TUI for **Frenetic Warden** (`https://api.freneticsecurity.com`).
 
 Zero local daemons, zero local Docker builds, and zero personal access tokens — authentication uses OAuth device login with OS keyring storage, and all code scanning, agentic incident triage, and air-gapped gVisor build/test verification run on the managed EU control plane.
 
@@ -34,7 +34,7 @@ warden login
 # 2. Connect the read-only Frenetic Warden GitHub App to your repositories
 warden connect --app core
 
-# 3. View actionable verified fixes and top risks, or launch the interactive 6-tab TUI
+# 3. View actionable verified fixes and top risks, or launch the interactive 4-tab TUI
 warden summary
 warden tui
 ```
@@ -65,7 +65,7 @@ warden workspace rename "My Org"       # Rename your active workspace
 
 ### Live Infrastructure Shield, Opt-In Customer Containment & Agentic Triage
 
-Connect read-only outbound agents from [`frenetic-warden-agent`](https://github.com/teempai/frenetic-warden-agent), monitor Kubernetes/cloud/PostgreSQL posture and Tetragon eBPF runtime events, run AI incident triage with cross-signal correlation, opt into 3-tier reversible containment (`observe` → `approve` → `auto_contain`), and manage containment orders + GitHub PRs in **`warden actions`** / TUI **`6 Actions`**. All newly connected infrastructure targets default strictly to **`observe`** mode.
+Connect read-only outbound agents from [`frenetic-warden-agent`](https://github.com/teempai/frenetic-warden-agent), monitor Kubernetes/cloud/PostgreSQL posture and Tetragon eBPF runtime events, run AI incident triage with cross-signal correlation, opt into 3-tier reversible containment (`observe` → `approve` → `auto_contain`), and manage containment orders, virtual patches, verified fixes & GitHub PRs in **`warden actions`** / TUI **`4 Actions`**. All newly connected infrastructure targets default strictly to **`observe`** mode.
 
 ```bash
 warden infra list                      # List connected K8s, cloud, PG, eBPF & telemetry targets
@@ -92,10 +92,8 @@ warden incidents remediate <id>        # Closed-loop IaC hardening PR (--force o
 
 - **`1 Repos`** — Connected repositories, sandbox baselines, Auto-PR status, and quick scans
 - **`2 Infra`** — Live infrastructure targets, connect modal, on-demand probes, actuator status, and 3-mode `observe` / `approve` / `auto_contain` policy controls
-- **`3 Advisories`** — Global GHSA/OSV/Malware + CISA KEV threat feed with workspace stack matches
-- **`4 Triage`** — Unified live incidents & code triage with AI reasoning, `raw:` vs. calibrated severity, correlated signals, `Operator Runbook`, **`F2 Triage`**, and **`F4 Contain`** (dynamic customer actuator actions + control-plane levers)
-- **`5 Fixes`** — Verified patches, diffs, sandbox validation checklists, and PR handoff
-- **`6 Actions`** — Unified outbound actions ledger combining **Containment Orders** (`PENDING_APPROVAL`, `DISPATCHED`, `APPLIED`, `RELEASED`) and **GitHub Rollout PRs** with **`g`** source filtering (`ALL` / `CONTAINMENT` / `PRS`), **`F4 Approve`**, and **`F6 Release`**
+- **`3 Threats`** — Unified workspace threats: live runtime/drift incidents, threat triage & remediation jobs, open code/SAST/IaC findings, and matched advisories (press **`g`** to filter `ALL` / `LIVE` / `DRIFT` / `CODE` / `GLOBAL INTEL` for the full GHSA/OSV/Malware + CISA KEV firehose), with AI reasoning, `raw:` vs. calibrated severity, `Operator Runbook`, **`F2 Triage`**, **`F4 Contain`**, and **`F5 Remediate`**
+- **`4 Actions`** — Unified outbound actions ledger combining **Containment Orders** (`PENDING_APPROVAL`, `DISPATCHED`, `APPLIED`, `RELEASED`), **Virtual Patches**, **Verified Code/IaC Fixes**, and **GitHub Rollout PRs** with **`g`** source filtering (`ALL` / `NEEDS APPROVAL` / `CONTAINMENT` / `PATCHES & PRS`), **`F4 Approve`**, **`F5 Open PR`**, and **`F6 Release/Reject`**
 
 ## Data Handling & Privacy
 

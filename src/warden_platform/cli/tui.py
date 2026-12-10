@@ -1,9 +1,10 @@
 """`B · Ledger` (Mineral Editorial v2.0) remote Textual TUI for Frenetic Warden Cloud.
 
 Thin stateless terminal console backed strictly by the Frenetic Warden Control Plane API
-(`api.freneticsecurity.com`). Provides five numbered views — Repos, Infra, Threats,
-Triage, and unified Actions (containment orders, virtual patches, verified fixes & PRs) —
-with live split detail panes, full AI "why" observability, and interactive approvals.
+(`api.freneticsecurity.com`). Provides four numbered views — Repos, Infra, Threats
+(all workspace threats + live AI triage + optional global intel feed), and unified Actions
+(containment orders, virtual patches, verified fixes & PRs) — with live split detail panes,
+full AI "why" observability, and interactive approvals.
 """
 
 from __future__ import annotations
@@ -123,18 +124,20 @@ def _save_ui_dark_pref(dark: bool) -> None:
 _TAB_META: list[tuple[str, str, str]] = [
     ("repos", "1", "Repos"),
     ("infra", "2", "Infra"),
-    ("advisories", "3", "Threats"),
-    ("triage", "4", "Triage"),
-    ("prs", "5", "Actions"),
+    ("triage", "3", "Threats"),
+    ("prs", "4", "Actions"),
 ]
 
 _TAB_TABLE_IDS = {
     "repos": "#tbl-repos",
     "infra": "#tbl-infra",
-    "advisories": "#tbl-advisories",
     "triage": "#tbl-triage",
     "prs": "#tbl-prs",
 }
+
+_NON_THREAT_JOB_TYPES = frozenset(
+    {"REPO_SNAPSHOT", "TIER1_AUDIT", "CODE_AUDIT", "BASELINE_CHECK", "ROLLOUT_PR"}
+)
 
 # Fixed-width column schemas `(key, label, width)` so columns NEVER jump or corrupt across
 # 12s auto-refreshes, filter edits, state transitions, or empty/error states.
@@ -154,22 +157,13 @@ _TABLE_COLUMNS: dict[str, tuple[tuple[str, str, int], ...]] = {
         ("repo", "LINKED REPO", 22),
         ("checked", "CHECKED", 10),
     ),
-    "advisories": (
-        ("sev", "SEV", 10),
-        ("stack", "STACK", 18),
-        ("src", "SRC", 15),
-        ("advisory", "ADVISORY", 20),
-        ("package", "PACKAGE", 24),
-        ("fixed", "FIXED / RANGE", 16),
-        ("age", "AGE", 8),
-    ),
     "triage": (
         ("state", "STATE / VERDICT", 15),
-        ("stage", "STAGE", 12),
+        ("stage", "SOURCE", 12),
         ("sev", "SEV", 10),
-        ("repo", "REPOSITORY", 22),
-        ("target", "TARGET / ADVISORY", 26),
-        ("fix", "PIPELINE / FIX", 17),
+        ("repo", "TARGET / REPO", 22),
+        ("target", "THREAT / PACKAGE", 26),
+        ("fix", "TRIAGE / FIX", 17),
         ("age", "AGE", 8),
     ),
     "prs": (
@@ -379,20 +373,20 @@ class HelpModal(ModalScreen[None]):
     def _build_help_text(pal: LedgerPalette = LIGHT_PALETTE) -> Text:
         t = Text()
         rows = [
-            ("1 – 5", "Switch views: 1 Repos · 2 Infra · 3 Threats · 4 Triage · 5 Actions"),
+            ("1 – 4", "Switch views: 1 Repos · 2 Infra · 3 Threats · 4 Actions"),
             ("↑ / ↓ / j / k", "Move row cursor and inspect live split detail panes"),
             ("F1  or  ?", "Toggle this keyboard shortcut reference"),
-            ("F2  or  s", "Scan repo (1 Repos / 3 Threats), Probe (2 Infra), or AI Triage (4 Triage)"),
-            ("F3  or  Enter", "Open full-screen detail inspector (why necessary, evidence, receipt, diff)"),
-            ("F4  or  a", "Contain (4 Triage) / Approve order, promote virtual patch, or approve patch (5 Actions)"),
-            ("F5  or  o", "Open Pull Request for patch (5 Actions / 4 Triage) OR Remediate incident → PR"),
-            ("F6  or  x", "Release incident (4 Triage) / Release order, retire v-patch, or reject patch (5 Actions)"),
+            ("F2  or  s", "Scan repo (1 Repos / matched Threat), Probe (2 Infra), or AI Triage incident (3 Threats)"),
+            ("F3  or  Enter", "Open full-screen detail inspector (why necessary, reasoning, evidence, diff)"),
+            ("F4  or  a", "Contain / Approve fix (3 Threats) · Approve order, promote v-patch, or Approve & Open PR (4 Actions)"),
+            ("F5  or  o", "Open Pull Request / Remediate incident → PR (3 Threats) · View PR (4 Actions)"),
+            ("F6  or  x", "Release incident / Reject fix (3 Threats) · Release order, retire v-patch, or reject patch (4 Actions)"),
             ("F7  or  /", "Toggle live filter bar (Esc clears & closes filter)"),
             ("F8  or  e", "Export SARIF 2.1.0 report for selected repository to local file"),
             ("Click POLICY / p", "Configure Auto-PR rules (1 Repos) OR Containment ladder (2 Infra)"),
             ("c   or  +", "Connect GitHub repos (1 Repos) OR Infrastructure target (2 Infra)"),
             ("b", "Enable workspace Shield telemetry & GitHub App check (observe mode) on 2 Infra"),
-            ("g", "Cycle filter: 4 Triage (ALL/LIVE/DRIFT/CODE) · 5 Actions (ALL/APPROVAL/CONTAIN/PATCHES)"),
+            ("g", "Cycle filter: 3 Threats (ALL/LIVE/DRIFT/CODE/GLOBAL INTEL) · 4 Actions (ALL/APPROVAL/CONTAIN/PATCHES)"),
             ("K   (Shift+K)", "Pause / resume untrusted sandbox execution (fail-closed kill switch)"),
             ("P   (Shift+P)", "Inspect data handling & toggle anonymized vulnerability corpus opt-out"),
             ("-   or  Del", "Remove selected repo (1 Repos) OR infrastructure target (2 Infra)"),
@@ -409,8 +403,8 @@ class HelpModal(ModalScreen[None]):
         t.append("Workflow: ", style=f"bold {pal.ink}")
         t.append(
             "1 Repos (connect & Auto-PR) → 2 Infra (Live Shield posture, air-gap canary, eBPF) "
-            "→ 3 Threats (global GHSA/OSV/KEV feed) → 4 Triage (unified runtime incidents + drift + code) "
-            "→ 5 Actions (Containment Orders, Virtual Patches & Verified Code/IaC Patches/PRs).",
+            "→ 3 Threats (all workspace runtime, drift, code & matched CVE threats + live AI triage; g for Global Intel) "
+            "→ 4 Actions (Containment Orders, Virtual Patches & Verified Code/IaC Patches/PRs).",
             style=pal.ink_muted,
         )
         return t
@@ -2147,7 +2141,7 @@ class PrivacySettingsModal(ModalScreen[bool | None]):
 
 
 class ContainIncidentModal(ModalScreen[dict[str, str] | None]):
-    """Reversible containment picker for a runtime/drift incident (`F4` / `a` on 4 Triage)."""
+    """Reversible containment picker for a runtime/drift incident (`F4` / `a` on 3 Threats)."""
 
     BINDINGS = [Binding("escape", "cancel", "Cancel", priority=True)]
 
@@ -2212,7 +2206,7 @@ class ContainIncidentModal(ModalScreen[dict[str, str] | None]):
                 style=f"bold {pal.emerald}",
             )
         body.append(
-            "\nChoose a low-blast-radius, reversible containment action (tracked in 5 Actions; undo via F6 Release):",
+            "\nChoose a low-blast-radius, reversible containment action (tracked in 4 Actions; undo via F6 Release):",
             style=pal.ink_muted,
         )
         ev = self._inc.get("evidence") or {}
@@ -2285,9 +2279,8 @@ class WardenRemoteTUI(App[None]):
     BINDINGS = [
         Binding("1", "tab_repos", "Repositories", show=False),
         Binding("2", "tab_infra", "Infra", show=False),
-        Binding("3", "tab_advisories", "Threats", show=False),
-        Binding("4", "tab_triage", "Triage", show=False),
-        Binding("5", "tab_prs", "Actions", show=False),
+        Binding("3", "tab_triage", "Threats", show=False),
+        Binding("4", "tab_prs", "Actions", show=False),
         Binding("f1", "help", "Help", priority=True),
         Binding("question_mark", "help", "Help", show=False),
         Binding("f2", "scan_selected", "Scan", priority=True),
@@ -2639,6 +2632,7 @@ class WardenRemoteTUI(App[None]):
         self._search_debounce_timer: Timer | None = None
         self._last_triage_server_q: str = ""
         self._unified_triage: list[dict[str, Any]] = []
+        self._workspace_threats_count: int = 0
         self._fixes: list[dict[str, Any]] = []
         self._fixes_by_id: dict[str, dict[str, Any]] = {}
         self._fixes_by_finding: dict[str, dict[str, Any]] = {}
@@ -2653,7 +2647,6 @@ class WardenRemoteTUI(App[None]):
         self._shown_rows: dict[str, list[dict[str, Any]]] = {
             "repos": [],
             "infra": [],
-            "advisories": [],
             "triage": [],
             "prs": [],
         }
@@ -2698,7 +2691,6 @@ class WardenRemoteTUI(App[None]):
                 with ContentSwitcher(initial="tbl-triage", id="view-switcher"):
                     yield LedgerDataTable(id="tbl-repos", cursor_type="row", zebra_stripes=True)
                     yield LedgerDataTable(id="tbl-infra", cursor_type="row", zebra_stripes=True)
-                    yield LedgerDataTable(id="tbl-advisories", cursor_type="row", zebra_stripes=True)
                     yield LedgerDataTable(id="tbl-triage", cursor_type="row", zebra_stripes=True)
                     yield LedgerDataTable(id="tbl-prs", cursor_type="row", zebra_stripes=True)
                 with Horizontal(id="table-footer"):
@@ -2760,6 +2752,8 @@ class WardenRemoteTUI(App[None]):
         rec = self._selected_record() if self._active_tab == "triage" else None
         if rec and rec.get("_kind") == "incident":
             triage_chips |= {"chip-inc-triage", "chip-inc-contain", "chip-inc-remediate", "chip-inc-release"}
+        elif rec and rec.get("_kind") == "advisory":
+            triage_chips.add("chip-scan")
         else:
             triage_chips |= {"chip-approve", "chip-open-pr", "chip-reject"}
 
@@ -2807,7 +2801,6 @@ class WardenRemoteTUI(App[None]):
                 "chip-help",
                 "chip-quit",
             },
-            "advisories": {"chip-scan", "chip-detail", "chip-filter", "chip-help", "chip-quit"},
             "triage": triage_chips,
             "prs": actions_chips,
         }
@@ -2838,14 +2831,14 @@ class WardenRemoteTUI(App[None]):
         self._set_toast(f"● Switched to {'Dark' if self._dark_mode else 'Light'} mode")
 
     def _sync_switcher_to_active_tab(self) -> None:
-        # ContentSwitcher matches direct child widget IDs (`tbl-repos`, `tbl-advisories`, ...)
+        # ContentSwitcher matches direct child widget IDs (`tbl-repos`, `tbl-infra`, `tbl-triage`, `tbl-prs`)
         target_id = _TAB_TABLE_IDS[self._active_tab].lstrip("#")
         self.query_one("#view-switcher", ContentSwitcher).current = target_id
 
     def _maybe_auto_refresh(self) -> None:
         if (
             len(self.screen_stack) == 1
-            and self._active_tab in {"repos", "infra", "advisories", "triage", "prs"}
+            and self._active_tab in {"repos", "infra", "triage", "prs"}
             and (self._refresh_worker is None or self._refresh_worker.is_finished)
         ):
             self.action_refresh()
@@ -2965,12 +2958,14 @@ class WardenRemoteTUI(App[None]):
                 self._advisories = []
                 self._advisories_counts = {}
         except Exception as exc:
-            self._render_table_error("advisories", str(exc))
+            if self._triage_source_filter == "GLOBAL INTEL":
+                self._render_table_error("triage", str(exc))
             return
-        self._render_advisories_table()
+        self._render_triage_table()
         self._update_nav_tabs()
         self._render_summary_ribbon()
-        if self._active_tab == "advisories":
+        if self._active_tab == "triage":
+            self._sync_action_bar_for_tab()
             self._render_detail_panes()
 
     def _server_search_query(self) -> str:
@@ -3047,6 +3042,7 @@ class WardenRemoteTUI(App[None]):
             params: dict[str, str] = {
                 "limit": str(self._triage_limit),
                 "offset": str(self._triage_offset),
+                "threats_only": "true",
             }
             if self._audits_severity_filter == "LOW":
                 params["include_all"] = "true"
@@ -3160,12 +3156,13 @@ class WardenRemoteTUI(App[None]):
     @staticmethod
     def _row_identity(tab_key: str, rec: dict[str, Any]) -> str:
         if tab_key == "triage":
-            return f"{rec.get('_kind', 'job')}:{rec.get('id') or rec.get('finding_id') or ''}"
-        if tab_key == "advisories":
-            return str(
-                rec.get("id")
-                or f"{rec.get('source')}:{rec.get('external_id')}:{rec.get('ecosystem')}:{rec.get('package_name')}"
-            )
+            kind = str(rec.get("_kind") or "job")
+            if kind == "advisory":
+                return (
+                    f"advisory:{rec.get('id') or rec.get('external_id') or rec.get('advisory_ref') or ''}"
+                    f":{rec.get('ecosystem') or ''}:{rec.get('package_name') or ''}"
+                )
+            return f"{kind}:{rec.get('id') or rec.get('finding_id') or ''}"
         if tab_key == "prs":
             ak = str(rec.get("_action_kind") or "pr")
             return f"{ak}:{rec.get('id') or rec.get('pr_number') or rec.get('branch_name') or ''}"
@@ -3268,11 +3265,32 @@ class WardenRemoteTUI(App[None]):
         return None
 
     def _build_unified_triage_items(self) -> list[dict[str, Any]]:
-        """Merge live runtime/drift incidents + `/v1/triage` jobs + open `/v1/audits` findings."""
+        """Build unified `3 Threats` rows: workspace incidents + threat triage jobs + open findings + matched CVEs,
+        or the full global advisory firehose when `g` is set to `GLOBAL INTEL`."""
+        src_filter = self._triage_source_filter  # None | "LIVE" | "DRIFT" | "CODE" | "GLOBAL INTEL"
+
+        if src_filter == "GLOBAL INTEL":
+            global_rows: list[dict[str, Any]] = []
+            for adv in self._advisories:
+                row = dict(adv)
+                row["_kind"] = "advisory"
+                global_rows.append(row)
+            self._unified_triage = global_rows
+            return global_rows
+
         findings_by_id = {str(f.get("id") or ""): f for f in self._audits if f.get("id")}
         covered_findings: set[str] = set()
+        covered_repo_refs: set[tuple[str, str]] = set()
         merged: list[dict[str, Any]] = []
-        src_filter = self._triage_source_filter  # None | "LIVE" | "DRIFT" | "CODE"
+
+        def _record_repo_ref(repo_id_val: Any, *refs: Any) -> None:
+            rid_s = str(repo_id_val or "").strip()
+            for r in refs:
+                ref_s = str(r or "").strip().upper()
+                if ref_s:
+                    covered_repo_refs.add((rid_s, ref_s))
+                    if rid_s:
+                        covered_repo_refs.add(("", ref_s))
 
         def _meets_triage_threshold(item: dict[str, Any]) -> bool:
             sev = str(item.get("severity") or "").strip().upper()
@@ -3286,12 +3304,7 @@ class WardenRemoteTUI(App[None]):
                 return True
             if sev in {"LOW", "INFO"}:
                 return False
-            return item.get("_kind") == "job" and str(item.get("job_type") or "").upper() not in {
-                "CVE_TRIAGE",
-                "REMEDIATION",
-                "INCIDENT_TRIAGE",
-                "INCIDENT_REMEDIATION",
-            }
+            return False
 
         # 1. Live runtime incidents & infrastructure drift (pinned above code findings)
         if src_filter in {None, "LIVE", "DRIFT"}:
@@ -3316,6 +3329,9 @@ class WardenRemoteTUI(App[None]):
 
         if src_filter in {None, "CODE"}:
             for j in self._triage:
+                jtype = str(j.get("job_type") or "").upper()
+                if jtype in _NON_THREAT_JOB_TYPES:
+                    continue
                 row = dict(j)
                 row["_kind"] = "job"
                 fid = str(row.get("finding_id") or "")
@@ -3330,6 +3346,7 @@ class WardenRemoteTUI(App[None]):
                 for rel_fid in row.get("related_finding_ids") or []:
                     if rel_fid:
                         covered_findings.add(str(rel_fid))
+                _record_repo_ref(row.get("repo_id"), row.get("advisory_id"), row.get("cve_id"))
                 if _meets_triage_threshold(row):
                     merged.append(row)
 
@@ -3339,6 +3356,7 @@ class WardenRemoteTUI(App[None]):
                     continue
                 rid = str(f.get("repo_id") or "")
                 rule = str(f.get("advisory_id") or f.get("rule_id") or "")
+                _record_repo_ref(rid, rule, f.get("advisory_id"), f.get("rule_id"))
                 candidate = {
                     "_kind": "finding",
                     "id": fid,
@@ -3370,6 +3388,40 @@ class WardenRemoteTUI(App[None]):
                 if _meets_triage_threshold(candidate):
                     merged.append(candidate)
 
+            # Merge matched global advisories (affecting connected repos) not already covered by a job or finding
+            for adv in self._advisories:
+                matched_repos = adv.get("matched_repos") or []
+                matched_cnt = int(adv.get("matched_count") or len(matched_repos))
+                if matched_cnt <= 0:
+                    continue
+                refs = [
+                    str(x or "").strip().upper()
+                    for x in (
+                        adv.get("advisory_ref"),
+                        adv.get("ghsa_id"),
+                        adv.get("cve_id"),
+                        adv.get("external_id"),
+                    )
+                    if str(x or "").strip()
+                ]
+                already_covered = False
+                if matched_repos:
+                    all_repos_covered = True
+                    for mr in matched_repos:
+                        m_rid = str(mr.get("repo_id") or "").strip()
+                        if not any((m_rid, ref) in covered_repo_refs for ref in refs):
+                            all_repos_covered = False
+                            break
+                    already_covered = all_repos_covered
+                else:
+                    already_covered = any(("", ref) in covered_repo_refs for ref in refs)
+                if already_covered:
+                    continue
+                adv_row = dict(adv)
+                adv_row["_kind"] = "advisory"
+                if _meets_triage_threshold(adv_row):
+                    merged.append(adv_row)
+
         def _sort_key(item: dict[str, Any]) -> tuple[int, int, int, str, str]:
             st = str(item.get("status") or "").upper()
             vd = str(item.get("triage_verdict") or "").upper()
@@ -3382,6 +3434,8 @@ class WardenRemoteTUI(App[None]):
                     bucket = -2 if inc_kind != "drift" else -1
                 else:
                     bucket = 7
+            elif item.get("_kind") == "advisory":
+                bucket = 1 if (item.get("is_malware") or item.get("kev_listed")) else 4
             elif st == "RUNNING":
                 bucket = 0
             elif st == "QUEUED":
@@ -3400,12 +3454,14 @@ class WardenRemoteTUI(App[None]):
                 bucket,
                 emergency_rank,
                 sev_rank,
-                str(item.get("updated_at") or ""),
+                str(item.get("updated_at") or item.get("published_at") or ""),
                 str(item.get("id") or ""),
             )
 
         merged.sort(key=_sort_key)
         self._unified_triage = merged
+        if src_filter is None:
+            self._workspace_threats_count = len(merged)
         return merged
 
     def _render_infra_table(self) -> None:
@@ -3503,55 +3559,6 @@ class WardenRemoteTUI(App[None]):
             prev_scroll_x=prev_scroll_x,
         )
 
-    def _render_advisories_table(self) -> None:
-        selected_id, prev_row, prev_scroll_y, prev_scroll_x = self._capture_selection("advisories")
-        tbl = self._prepare_table_for_rows("advisories")
-
-        shown: list[dict[str, Any]] = []
-        for adv in self._advisories:
-            ref = str(adv.get("advisory_ref") or adv.get("ghsa_id") or adv.get("cve_id") or adv.get("external_id") or "-")
-            pkg = f"{adv.get('ecosystem')}:{adv.get('package_name')}" if adv.get("ecosystem") else str(adv.get("package_name") or "-")
-            matched_slugs = " ".join(m.get("repo_slug", "") for m in (adv.get("matched_repos") or []))
-            if not self._matches_filter(
-                adv.get("severity"),
-                adv.get("source"),
-                "kev" if adv.get("kev_listed") else "",
-                "malware" if adv.get("is_malware") else "",
-                ref,
-                adv.get("cve_id"),
-                pkg,
-                adv.get("title"),
-                adv.get("stack_status"),
-                matched_slugs,
-            ):
-                continue
-            shown.append(adv)
-            fix_txt = f"fix {adv['fixed_version']}" if adv.get("fixed_version") else str(adv.get("affected_range") or "-")
-            tbl.add_row(
-                format_severity_chip(adv.get("severity"), on_dark=self._dark_mode),
-                format_stack_match(int(adv.get("matched_count") or 0), on_dark=self._dark_mode),
-                format_advisory_source(
-                    adv.get("source"),
-                    kev_listed=bool(adv.get("kev_listed")),
-                    is_malware=bool(adv.get("is_malware")),
-                    on_dark=self._dark_mode,
-                ),
-                _cell_text(ref, 20),
-                _cell_text(pkg, 24),
-                _cell_text(fix_txt, 16),
-                _cell_text(relative_time(adv.get("updated_at") or adv.get("published_at")), 8),
-            )
-
-        self._restore_selection(
-            "advisories",
-            tbl,
-            shown,
-            selected_id=selected_id,
-            prev_row=prev_row,
-            prev_scroll_y=prev_scroll_y,
-            prev_scroll_x=prev_scroll_x,
-        )
-
     def _render_triage_table(self) -> None:
         selected_id, prev_row, prev_scroll_y, prev_scroll_x = self._capture_selection("triage")
         tbl = self._prepare_table_for_rows("triage")
@@ -3559,6 +3566,59 @@ class WardenRemoteTUI(App[None]):
         items = self._build_unified_triage_items()
         shown: list[dict[str, Any]] = []
         for item in items:
+            if item.get("_kind") == "advisory":
+                ref = str(item.get("advisory_ref") or item.get("ghsa_id") or item.get("cve_id") or item.get("external_id") or "-")
+                pkg = f"{item.get('ecosystem')}:{item.get('package_name')}" if item.get("ecosystem") else str(item.get("package_name") or "-")
+                matched_repos = item.get("matched_repos") or []
+                matched_cnt = int(item.get("matched_count") or len(matched_repos))
+                matched_slugs = " ".join(m.get("repo_slug", "") for m in matched_repos)
+                if not self._matches_filter(
+                    item.get("severity"),
+                    item.get("source"),
+                    "kev" if item.get("kev_listed") else "",
+                    "malware" if item.get("is_malware") else "",
+                    ref,
+                    item.get("cve_id"),
+                    pkg,
+                    item.get("title"),
+                    item.get("stack_status"),
+                    matched_slugs,
+                ):
+                    continue
+                shown.append(item)
+                repo_lbl = str(matched_repos[0].get("repo_slug") or "-") if matched_repos else "Global intel"
+                if len(matched_repos) > 1:
+                    repo_lbl = f"{repo_lbl} +{len(matched_repos) - 1}"
+                target_cell = Text(no_wrap=True, overflow="ellipsis")
+                flags = format_threat_flags(
+                    kev_listed=bool(item.get("kev_listed")),
+                    is_malware=bool(item.get("is_malware")),
+                )
+                if len(flags) > 0:
+                    target_cell.append_text(flags)
+                    target_cell.append(" ")
+                    avail = max(4, 26 - len(flags.plain) - 1)
+                else:
+                    avail = 26
+                target_raw = f"{ref} · {pkg}"
+                target_cell.append(target_raw if len(target_raw) <= avail else target_raw[: max(1, avail - 1)] + "…")
+                fix_txt = f"fix {item['fixed_version']}" if item.get("fixed_version") else str(item.get("affected_range") or "-")
+                tbl.add_row(
+                    format_stack_match(matched_cnt, on_dark=self._dark_mode),
+                    format_advisory_source(
+                        item.get("source"),
+                        kev_listed=bool(item.get("kev_listed")),
+                        is_malware=bool(item.get("is_malware")),
+                        on_dark=self._dark_mode,
+                    ),
+                    format_severity_chip(item.get("severity"), on_dark=self._dark_mode),
+                    _cell_text(repo_lbl, 22, style=self._pal.ink if matched_repos else self._pal.ink_muted),
+                    target_cell,
+                    _cell_text(fix_txt, 17, style=self._pal.emerald if item.get("fixed_version") else self._pal.ink_muted),
+                    _cell_text(relative_time(item.get("updated_at") or item.get("published_at")), 8),
+                )
+                continue
+
             if item.get("_kind") == "incident":
                 inc_kind = str(item.get("incident_kind") or "drift")
                 target = str(item.get("title") or item.get("rule_id") or "-")
@@ -3993,17 +4053,19 @@ class WardenRemoteTUI(App[None]):
         )
 
     def _update_nav_tabs(self) -> None:
-        local_triage = len(self._unified_triage) if self._unified_triage else (len(self._triage) + len(self._audits))
-        triage_badge = (
-            max(local_triage, self._triage_total_count + self._audits_total_count)
+        if self._triage_source_filter is None:
+            local_threats = len(self._unified_triage)
+        else:
+            local_threats = self._workspace_threats_count
+        threats_badge = (
+            max(local_threats, self._triage_total_count + self._audits_total_count)
             if self._has_triage_pagination()
-            else local_triage
+            else local_threats
         )
         counts = {
             "repos": len(self._repos),
             "infra": len(self._infra_targets),
-            "advisories": len(self._advisories),
-            "triage": triage_badge,
+            "triage": threats_badge,
             "prs": len(self._build_unified_action_rows()),
         }
         for key, _num, _label in _TAB_META:
@@ -4101,7 +4163,7 @@ class WardenRemoteTUI(App[None]):
             if sh.get("sandbox_paused"):
                 t.append("  ·  ", style=pal.ink_faint)
                 t.append("■ SANDBOX PAUSED (K to resume)", style=f"bold {pal.clay}")
-        elif tab == "advisories":
+        elif tab == "triage" and self._triage_source_filter == "GLOBAL INTEL":
             c = self._advisories_counts
             total = c.get("total", len(self._advisories))
             matched = c.get("matched", sum(1 for a in self._advisories if a.get("matched_count")))
@@ -4109,7 +4171,7 @@ class WardenRemoteTUI(App[None]):
             high = c.get("high", sum(1 for a in self._advisories if a.get("severity") == "HIGH"))
             kev_n = c.get("kev", sum(1 for a in self._advisories if a.get("kev_listed")))
             mal_n = c.get("malware", sum(1 for a in self._advisories if a.get("is_malware")))
-            t.append(f"{total} threats", style=f"bold {pal.ink}")
+            t.append(f"{total} global intel", style=f"bold {pal.ink}")
             t.append("  ·  ", style=pal.ink_faint)
             t.append("■ ", style=pal.clay)
             t.append(f"{matched} in stack", style=pal.clay if matched else pal.ink_muted)
@@ -4143,6 +4205,8 @@ class WardenRemoteTUI(App[None]):
                 in_pipe = 0
                 manual_n = 0
                 for i in items:
+                    if i.get("_kind") == "advisory":
+                        continue
                     has_fx = self._resolve_fix_for_triage_item(i) is not None
                     ip, _, _ = classify_triage_pipeline(i, has_fix=has_fx)
                     if ip:
@@ -4151,7 +4215,7 @@ class WardenRemoteTUI(App[None]):
                         manual_n += 1
                 not_aff = sum(1 for i in items if i.get("triage_verdict") == "NOT_AFFECTED")
                 failed = sum(1 for i in items if i.get("status") in {"FAILED", "DEAD_LETTER"})
-            t.append(f"{total} in triage", style=f"bold {pal.ink}")
+            t.append(f"{total} threats", style=f"bold {pal.ink}")
             t.append("  ·  ", style=pal.ink_faint)
             t.append("● ", style=pal.emerald if in_pipe else pal.ink_muted)
             t.append(
@@ -4230,23 +4294,28 @@ class WardenRemoteTUI(App[None]):
             ws_name = str(tenant.get("name") or tenant.get("slug"))
             ws_slug = str(tenant.get("slug") or "")
             ws_sub = f"workspace: {ws_name} ({ws_slug})" if ws_slug and ws_slug != ws_name else f"workspace: {ws_name}"
-        triage_sub = "live incidents + medium+ code · g source filter"
-        if self._triage_source_filter:
-            triage_sub = f"source: {self._triage_source_filter} (g cycle) · {triage_sub}"
-        if self._audits_severity_filter:
-            triage_sub = f"severity: {self._audits_severity_filter} (v cycle)"
-        has_more_pages = self._has_triage_pagination()
-        if has_more_pages:
-            page_no = max(
-                (self._triage_offset // max(1, self._triage_limit)) + 1,
-                (self._audits_offset // max(1, self._audits_limit)) + 1,
-            )
-            total_pages = max(
-                1,
-                (self._triage_total_count + self._triage_limit - 1) // max(1, self._triage_limit),
-                (self._audits_total_count + self._audits_limit - 1) // max(1, self._audits_limit),
-            )
-            triage_sub = f"{triage_sub} · page {page_no}/{total_pages} ([ / ])"
+        if self._triage_source_filter == "GLOBAL INTEL":
+            triage_title = "■ Global threat intel feed (GHSA · Malware · OSV · CISA KEV)"
+            triage_sub = "filter: GLOBAL INTEL (g cycle back to workspace threats) · F2 Scan matched repo"
+        else:
+            triage_title = "■ Threats (runtime + drift + code + matched CVEs)"
+            triage_sub = "all workspace threats & live AI triage · g filter (LIVE/DRIFT/CODE/GLOBAL INTEL)"
+            if self._triage_source_filter:
+                triage_sub = f"source: {self._triage_source_filter} (g cycle) · {triage_sub}"
+            if self._audits_severity_filter:
+                triage_sub = f"severity: {self._audits_severity_filter} (v cycle)"
+            if self._has_triage_pagination():
+                page_no = max(
+                    (self._triage_offset // max(1, self._triage_limit)) + 1,
+                    (self._audits_offset // max(1, self._audits_limit)) + 1,
+                )
+                total_pages = max(
+                    1,
+                    (self._triage_total_count + self._triage_limit - 1) // max(1, self._triage_limit),
+                    (self._audits_total_count + self._audits_limit - 1) // max(1, self._audits_limit),
+                )
+                triage_sub = f"{triage_sub} · page {page_no}/{total_pages} ([ / ])"
+        has_more_pages = self._has_triage_pagination() and self._triage_source_filter != "GLOBAL INTEL"
         actions_sub = (
             f"filter: {self._actions_source_filter} (g cycle) · containment, virtual patches, code patches & PRs"
             if self._actions_source_filter
@@ -4255,8 +4324,7 @@ class WardenRemoteTUI(App[None]):
         titles = {
             "repos": ("■ Connected repositories", ws_sub),
             "infra": ("■ Live infrastructure & runtime shield", "K8s posture · opt-in actuators · air-gap canary · cloud · Tetragon eBPF"),
-            "advisories": ("■ Global threat feed", "all severities · GHSA, Malware, OSV + CISA KEV"),
-            "triage": ("■ Unified triage (runtime + drift + code)", triage_sub),
+            "triage": (triage_title, triage_sub),
             "prs": ("■ Unified actions (Containment, Virtual Patches, Fixes & PRs)", actions_sub),
         }
         title, sub = titles[tab]
@@ -4283,23 +4351,19 @@ class WardenRemoteTUI(App[None]):
                 k = format_infra_kind(r.get("target_kind"))
                 kinds[k] = kinds.get(k, 0) + 1
             return "  ·  ".join(f"{k} {v}" for k, v in kinds.items()) or "press b to bootstrap or c to connect infra"
-        if tab == "advisories":
-            srcs: dict[str, int] = {}
-            for r in rows:
-                s = str(r.get("source") or "feed").upper()
-                srcs[s] = srcs.get(s, 0) + 1
-            return "  ·  ".join(f"{k} {v}" for k, v in srcs.items()) or "awaiting global threats"
         if tab == "triage":
             stages: dict[str, int] = {}
             for r in rows:
                 if r.get("_kind") == "incident":
                     lbl = "Incidents"
+                elif r.get("_kind") == "advisory":
+                    lbl = str(r.get("source") or "intel").upper()
                 elif r.get("job_type"):
                     lbl = format_job_stage(str(r.get("job_type") or ""))
                 else:
                     lbl = format_track_label(str(r.get("source_track") or ""))
                 stages[lbl] = stages.get(lbl, 0) + 1
-            return "  ·  ".join(f"{k} {v}" for k, v in stages.items()) or "triage queue idle"
+            return "  ·  ".join(f"{k} {v}" for k, v in stages.items()) or "no active threats"
         if tab == "repos":
             modes: dict[str, int] = {}
             for r in rows:
@@ -4346,8 +4410,7 @@ class WardenRemoteTUI(App[None]):
             empty_titles = {
                 "repos": ("■ Repository", "■ Sandbox baseline"),
                 "infra": ("■ Infrastructure target", "■ Live posture & probe evidence"),
-                "advisories": ("■ Threat", "■ Stack impact & threat details"),
-                "triage": ("■ Triage entry", "■ Stage-1 decision & verified fix"),
+                "triage": ("■ Threat", "■ AI triage decision, stack impact & verified fix"),
                 "prs": ("■ Action & why necessary", "■ Verification proof, evidence & diff"),
             }
             lt, rt = empty_titles[tab]
@@ -4357,10 +4420,8 @@ class WardenRemoteTUI(App[None]):
             right_card.border_subtitle = ""
             if tab == "infra":
                 empty_msg = "No live infrastructure targets connected yet. Press b to bootstrap Shield or c to connect your own K8s/UpCloud/eBPF infra."
-            elif tab == "advisories":
-                empty_msg = "Awaiting global GHSA / OSV threat feed. Press r to refresh."
             elif tab == "triage":
-                empty_msg = "No active runtime incidents, triage jobs, or open findings yet. Press F2 to scan a repo or 2 to inspect Infra Shield."
+                empty_msg = "No active workspace threats right now. Press g to browse Global Intel, F2 to scan a repo, or 2 to inspect Infra."
             elif tab == "repos":
                 empty_msg = "No repositories connected yet. Press c or + to connect GitHub repositories."
             else:
@@ -4371,11 +4432,11 @@ class WardenRemoteTUI(App[None]):
 
         if tab == "infra":
             self._render_infra_details(rec, left_card, right_card, left_body, right_body)
-        elif tab == "advisories":
-            self._render_advisory_details(rec, left_card, right_card, left_body, right_body)
         elif tab == "triage":
             if rec.get("_kind") == "incident":
                 self._render_incident_details(rec, left_card, right_card, left_body, right_body)
+            elif rec.get("_kind") == "advisory":
+                self._render_advisory_details(rec, left_card, right_card, left_body, right_body)
             else:
                 self._render_triage_details(rec, left_card, right_card, left_body, right_body)
         elif tab == "repos":
@@ -4508,7 +4569,7 @@ class WardenRemoteTUI(App[None]):
         if ev.get("manifest_path"):
             _kv_line(lt, "Manifest", str(ev["manifest_path"]), pal=pal)
         if inc.get("linked_fix_id"):
-            _kv_line(lt, "Linked Fix", f"fx_{str(inc['linked_fix_id'])[:8]} (see 5 Actions)", pal=pal, value_style=pal.emerald)
+            _kv_line(lt, "Linked Fix", f"fx_{str(inc['linked_fix_id'])[:8]} (see 4 Actions)", pal=pal, value_style=pal.emerald)
         _kv_line(lt, "Seen", f"first {relative_time(inc.get('first_seen_at'))} · last {relative_time(inc.get('last_seen_at'))}", pal=pal)
         left_body.update(lt)
 
@@ -4604,7 +4665,7 @@ class WardenRemoteTUI(App[None]):
                     rt.append(f"  ({ver}", style=pal.ink_muted)
                     rt.append(f" in {mf})" if mf else ")", style=pal.ink_muted)
                 rt.append("\n")
-            rt.append("Switch to Tab 4 (Triage) to watch Stage-1 triage & remediation.\n\n", style=pal.ink_muted)
+            rt.append("Press F2 to scan the affected repo or g to switch between workspace threats & Global Intel.\n\n", style=pal.ink_muted)
         else:
             rt.append("○ Not present in your indexed workspace dependencies.\n\n", style=pal.ink_muted)
         if adv.get("title"):
@@ -5078,6 +5139,8 @@ class WardenRemoteTUI(App[None]):
     def switch_tab(self, tab_key: str) -> None:
         if tab_key == "fixes":
             tab_key = "prs"
+        elif tab_key == "advisories":
+            tab_key = "triage"
         if tab_key not in _TAB_TABLE_IDS:
             return
         self._active_tab = tab_key
@@ -5101,7 +5164,7 @@ class WardenRemoteTUI(App[None]):
         self.switch_tab("infra")
 
     def action_tab_advisories(self) -> None:
-        self.switch_tab("advisories")
+        self.switch_tab("triage")
 
     def action_tab_triage(self) -> None:
         self.switch_tab("triage")
@@ -5127,7 +5190,7 @@ class WardenRemoteTUI(App[None]):
             return
         if self._active_tab != "triage":
             return
-        order: tuple[str | None, ...] = (None, "LIVE", "DRIFT", "CODE")
+        order: tuple[str | None, ...] = (None, "LIVE", "DRIFT", "CODE", "GLOBAL INTEL")
         idx = order.index(self._triage_source_filter) if self._triage_source_filter in order else 0
         self._triage_source_filter = order[(idx + 1) % len(order)]
         self._render_triage_table()
@@ -5136,7 +5199,9 @@ class WardenRemoteTUI(App[None]):
         self._render_summary_ribbon()
         self._update_table_chrome()
         self._render_detail_panes()
-        self._set_toast(f"● Triage source filter: {self._triage_source_filter or 'ALL (LIVE + DRIFT + CODE)'}")
+        self._set_toast(
+            f"● Threats filter: {self._triage_source_filter or 'ALL WORKSPACE THREATS (LIVE + DRIFT + CODE + MATCHED CVES)'}"
+        )
 
     def action_cursor_down(self) -> None:
         if not isinstance(self.focused, Input):
@@ -5249,7 +5314,6 @@ class WardenRemoteTUI(App[None]):
     def _rerender_all_tables(self) -> None:
         self._render_repos_table()
         self._render_infra_table()
-        self._render_advisories_table()
         self._render_triage_table()
         self._render_prs_table()
         self._render_summary_ribbon()
@@ -5271,7 +5335,7 @@ class WardenRemoteTUI(App[None]):
             return None, ""
         if self._active_tab == "repos":
             return str(rec.get("id") or "") or None, str(rec.get("github_slug") or "")
-        if self._active_tab == "advisories":
+        if rec.get("_kind") == "advisory":
             matched = rec.get("matched_repos") or []
             if matched:
                 first = matched[0]
@@ -5337,7 +5401,7 @@ class WardenRemoteTUI(App[None]):
                 body.append(json.dumps(rec["last_details"], indent=2), style=pal.ink_muted)
             return f"Infra · {rec.get('name') or '-'}", str(rec.get("id") or ""), body
 
-        if tab == "advisories":
+        if tab == "triage" and rec.get("_kind") == "advisory":
             ref = str(rec.get("advisory_ref") or rec.get("external_id") or "-")
             matched = rec.get("matched_repos") or []
             _kv_line(body, "Severity", format_severity_chip(rec.get("severity"), on_dark=dark), pal=pal)
