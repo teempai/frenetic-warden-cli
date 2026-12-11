@@ -92,7 +92,7 @@ warden incidents remediate <id>        # Closed-loop IaC hardening PR (--force o
 
 - **`1 Repos`** — Connected repositories, sandbox baselines, Auto-PR status, and quick scans
 - **`2 Infra`** — Live infrastructure targets, connect modal, on-demand probes, actuator status, and 3-mode `observe` / `approve` / `auto_contain` policy controls
-- **`3 Threats`** — Unified workspace threats: live runtime/drift incidents, threat triage & remediation jobs, open code/SAST/IaC findings, and matched advisories (press **`g`** to filter `ALL` / `LIVE` / `DRIFT` / `CODE` / `GLOBAL INTEL` for the full GHSA/OSV/Malware + CISA KEV firehose), with AI reasoning, `raw:` vs. calibrated severity, `Operator Runbook`, **`F2 Triage`**, **`F4 Contain`**, and **`F5 Remediate`**
+- **`3 Threats`** — Unified workspace threats: live runtime/drift incidents, threat triage & remediation jobs, open code/SAST/IaC findings, and matched advisories (press **`g`** to filter `ALL` / `TRIAGING` / `CONFIRMED` / `LIVE` / `DRIFT` / `CODE` / `GLOBAL INTEL` for the full GHSA/OSV/Malware + CISA KEV firehose), with AI reasoning, `raw:` vs. calibrated severity, `Operator Runbook`, **`F2 Triage`**, **`F4 Contain`**, and **`F5 Remediate`**
 - **`4 Actions`** — Unified outbound actions ledger combining **Containment Orders** (`PENDING_APPROVAL`, `DISPATCHED`, `APPLIED`, `RELEASED`), **Virtual Patches**, **Verified Code/IaC Fixes**, and **GitHub Rollout PRs** with **`g`** source filtering (`ALL` / `NEEDS APPROVAL` / `CONTAINMENT` / `PATCHES & PRS`), **`F4 Approve`**, **`F5 Open PR`**, and **`F6 Release/Reject`**
 
 ## Data Handling & Privacy

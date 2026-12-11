@@ -386,7 +386,7 @@ class HelpModal(ModalScreen[None]):
             ("Click POLICY / p", "Configure Auto-PR rules (1 Repos) OR Containment ladder (2 Infra)"),
             ("c   or  +", "Connect GitHub repos (1 Repos) OR Infrastructure target (2 Infra)"),
             ("b", "Enable workspace Shield telemetry & GitHub App check (observe mode) on 2 Infra"),
-            ("g", "Cycle filter: 3 Threats (ALL/LIVE/DRIFT/CODE/GLOBAL INTEL) · 4 Actions (ALL/APPROVAL/CONTAIN/PATCHES)"),
+            ("g", "Cycle filter: 3 Threats (ALL/TRIAGING/CONFIRMED/LIVE/DRIFT/CODE/GLOBAL INTEL) · 4 Actions (ALL/APPROVAL/CONTAIN/PATCHES)"),
             ("K   (Shift+K)", "Pause / resume untrusted sandbox execution (fail-closed kill switch)"),
             ("P   (Shift+P)", "Inspect data handling & toggle anonymized vulnerability corpus opt-out"),
             ("-   or  Del", "Remove selected repo (1 Repos) OR infrastructure target (2 Infra)"),
@@ -3267,7 +3267,7 @@ class WardenRemoteTUI(App[None]):
     def _build_unified_triage_items(self) -> list[dict[str, Any]]:
         """Build unified `3 Threats` rows: workspace incidents + threat triage jobs + open findings + matched CVEs,
         or the full global advisory firehose when `g` is set to `GLOBAL INTEL`."""
-        src_filter = self._triage_source_filter  # None | "LIVE" | "DRIFT" | "CODE" | "GLOBAL INTEL"
+        src_filter = self._triage_source_filter  # None | "TRIAGING" | "CONFIRMED" | "LIVE" | "DRIFT" | "CODE" | "GLOBAL INTEL"
 
         if src_filter == "GLOBAL INTEL":
             global_rows: list[dict[str, Any]] = []
@@ -3307,11 +3307,11 @@ class WardenRemoteTUI(App[None]):
             return False
 
         # 1. Live runtime incidents & infrastructure drift (pinned above code findings)
-        if src_filter in {None, "LIVE", "DRIFT"}:
+        if src_filter in {None, "TRIAGING", "CONFIRMED", "LIVE", "DRIFT"}:
             for inc in self._incidents:
                 inc_kind = str(inc.get("incident_kind") or "drift").lower()
                 inc_st = str(inc.get("status") or "ACTIVE").upper()
-                if inc_st in {"RESOLVED", "DISMISSED"} and src_filter is None:
+                if inc_st in {"RESOLVED", "DISMISSED"} and src_filter in {None, "TRIAGING", "CONFIRMED"}:
                     continue
                 if src_filter == "LIVE" and inc_kind == "drift":
                     continue
@@ -3327,7 +3327,7 @@ class WardenRemoteTUI(App[None]):
                 if _meets_triage_threshold(row):
                     merged.append(row)
 
-        if src_filter in {None, "CODE"}:
+        if src_filter in {None, "TRIAGING", "CONFIRMED", "CODE"}:
             for j in self._triage:
                 jtype = str(j.get("job_type") or "").upper()
                 if jtype in _NON_THREAT_JOB_TYPES:
@@ -3421,6 +3421,40 @@ class WardenRemoteTUI(App[None]):
                 adv_row["_kind"] = "advisory"
                 if _meets_triage_threshold(adv_row):
                     merged.append(adv_row)
+
+        if src_filter == "TRIAGING":
+            merged = [
+                item
+                for item in merged
+                if (
+                    item.get("_kind") == "job"
+                    and str(item.get("status") or "").upper() in {"RUNNING", "QUEUED"}
+                )
+                or (
+                    item.get("_kind") == "incident"
+                    and str(item.get("status") or "").upper() in {"ACTIVE", "CONTAINED"}
+                    and str(item.get("triage_status") or "").upper() in {"", "PENDING", "QUEUED", "RUNNING"}
+                )
+            ]
+        elif src_filter == "CONFIRMED":
+            merged = [
+                item
+                for item in merged
+                if (
+                    item.get("_kind") == "job"
+                    and (
+                        str(item.get("triage_verdict") or "").upper() == "AFFECTED"
+                        or self._resolve_fix_for_triage_item(item) is not None
+                    )
+                )
+                or item.get("_kind") in {"finding", "advisory"}
+                or (
+                    item.get("_kind") == "incident"
+                    and str(item.get("status") or "").upper() in {"ACTIVE", "CONTAINED"}
+                    and str(item.get("root_cause_class") or "").upper()
+                    not in {"BENIGN_OPERATIONAL", "FALSE_POSITIVE", "NOT_AFFECTED"}
+                )
+            ]
 
         def _sort_key(item: dict[str, Any]) -> tuple[int, int, int, str, str]:
             st = str(item.get("status") or "").upper()
@@ -4299,9 +4333,9 @@ class WardenRemoteTUI(App[None]):
             triage_sub = "filter: GLOBAL INTEL (g cycle back to workspace threats) · F2 Scan matched repo"
         else:
             triage_title = "■ Threats (runtime + drift + code + matched CVEs)"
-            triage_sub = "all workspace threats & live AI triage · g filter (LIVE/DRIFT/CODE/GLOBAL INTEL)"
+            triage_sub = "all workspace threats & live AI triage · g filter (TRIAGING/CONFIRMED/LIVE/DRIFT/CODE/GLOBAL INTEL)"
             if self._triage_source_filter:
-                triage_sub = f"source: {self._triage_source_filter} (g cycle) · {triage_sub}"
+                triage_sub = f"filter: {self._triage_source_filter} (g cycle) · {triage_sub}"
             if self._audits_severity_filter:
                 triage_sub = f"severity: {self._audits_severity_filter} (v cycle)"
             if self._has_triage_pagination():
@@ -5190,7 +5224,7 @@ class WardenRemoteTUI(App[None]):
             return
         if self._active_tab != "triage":
             return
-        order: tuple[str | None, ...] = (None, "LIVE", "DRIFT", "CODE", "GLOBAL INTEL")
+        order: tuple[str | None, ...] = (None, "TRIAGING", "CONFIRMED", "LIVE", "DRIFT", "CODE", "GLOBAL INTEL")
         idx = order.index(self._triage_source_filter) if self._triage_source_filter in order else 0
         self._triage_source_filter = order[(idx + 1) % len(order)]
         self._render_triage_table()
