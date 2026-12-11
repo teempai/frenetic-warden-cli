@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import json
 import webbrowser
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -167,14 +168,59 @@ _TABLE_COLUMNS: dict[str, tuple[tuple[str, str, int], ...]] = {
         ("age", "AGE", 8),
     ),
     "prs": (
-        ("kind", "TYPE", 12),
-        ("status", "STATE", 16),
-        ("action", "PROCEDURE", 28),
-        ("target", "TARGET / REPO", 24),
-        ("why", "WHY / SUMMARY", 32),
+        ("urgency", "URGENCY", 9),
+        ("kind", "TYPE", 11),
+        ("status", "STATE", 15),
+        ("action", "PROCEDURE", 26),
+        ("target", "TARGET / REPO", 22),
+        ("why", "WHY / SUMMARY", 29),
         ("age", "AGE", 9),
     ),
 }
+
+
+def _parse_iso_epoch(iso_ts: Any) -> float:
+    """Parse an ISO-8601 timestamp into UTC epoch seconds (0.0 if missing/unparseable)."""
+    raw = str(iso_ts or "").strip()
+    if not raw:
+        return 0.0
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return dt.timestamp()
+    except ValueError:
+        return 0.0
+
+
+def _latest_iso_ts(*candidates: Any) -> tuple[str, float]:
+    """Return `(raw_iso, utc_epoch)` for the most recent valid timestamp among `candidates`."""
+    best_raw = ""
+    best_epoch = 0.0
+    fallback_raw = ""
+    for cand in candidates:
+        raw = str(cand or "").strip()
+        if not raw:
+            continue
+        if not fallback_raw:
+            fallback_raw = raw
+        ep = _parse_iso_epoch(raw)
+        if ep > best_epoch:
+            best_epoch = ep
+            best_raw = raw
+    return (best_raw or fallback_raw), best_epoch
+
+
+def _format_action_urgency(label: str, pal: LedgerPalette) -> tuple[str, str]:
+    """Return `(badge_text, style)` for an Actions urgency tier (`NOW`/`REVIEW`/`OPEN`/`DONE`)."""
+    u = label.upper()
+    if u == "NOW":
+        return "▲ NOW", f"bold {pal.clay}"
+    if u == "REVIEW":
+        return "● REVIEW", f"bold {pal.ochre}"
+    if u == "OPEN":
+        return "○ OPEN", pal.emerald
+    return "· DONE", pal.ink_muted
 
 
 def _cell_text(value: Any, max_width: int, *, style: str = "") -> Text:
@@ -376,7 +422,7 @@ class HelpModal(ModalScreen[None]):
             ("1 – 4", "Switch views: 1 Repos · 2 Infra · 3 Threats · 4 Actions"),
             ("↑ / ↓ / j / k", "Move row cursor and inspect live split detail panes"),
             ("F1  or  ?", "Toggle this keyboard shortcut reference"),
-            ("F2  or  s", "Scan repo (1 Repos / matched Threat), Probe (2 Infra), or AI Triage incident (3 Threats)"),
+            ("F2  or  s", "Scan repo (1 Repos / matched Threat), Probe (2 Infra), AI Triage (3 Threats) · s toggles sort on 4 Actions"),
             ("F3  or  Enter", "Open full-screen detail inspector (why necessary, reasoning, evidence, diff)"),
             ("F4  or  a", "Contain / Approve fix (3 Threats) · Approve order, promote v-patch, or Approve & Open PR (4 Actions)"),
             ("F5  or  o", "Open Pull Request / Remediate incident → PR (3 Threats) · View PR (4 Actions)"),
@@ -2284,7 +2330,7 @@ class WardenRemoteTUI(App[None]):
         Binding("f1", "help", "Help", priority=True),
         Binding("question_mark", "help", "Help", show=False),
         Binding("f2", "scan_selected", "Scan", priority=True),
-        Binding("s", "scan_selected", "Scan", show=False),
+        Binding("s", "scan_or_sort", "Scan / Sort", show=False),
         Binding("f3", "show_detail", "Detail", priority=True),
         Binding("d", "show_detail", "Detail", show=False),
         Binding("j", "cursor_down", "Down", show=False),
@@ -2641,6 +2687,7 @@ class WardenRemoteTUI(App[None]):
         self._action_orders: list[dict[str, Any]] = []
         self._action_virtual_patches: list[dict[str, Any]] = []
         self._actions_source_filter: str | None = None  # None=ALL | NEEDS APPROVAL | CONTAINMENT | PATCHES & PRS
+        self._actions_sort_mode: str = "urgency"  # "urgency" | "newest"
         self._advisory_feed: str = ""
 
         # Currently displayed (filtered + sorted) rows per tab
@@ -2724,6 +2771,7 @@ class WardenRemoteTUI(App[None]):
             yield ActionChip("F5", "Remediate", "open_pr_selected", primary=True, id="chip-inc-remediate")
             yield ActionChip("F6", "Release", "reject_selected", id="chip-inc-release")
             yield ActionChip("g", "Source", "cycle_triage_source", id="chip-source")
+            yield ActionChip("s", "Sort: Urgency", "toggle_actions_sort", id="chip-actions-sort")
             yield ActionChip("F7", "Filter", "toggle_filter", id="chip-filter")
             yield ActionChip("F8", "SARIF", "export_sarif", id="chip-sarif")
             yield ActionChip("P", "Privacy", "open_privacy_modal", id="chip-privacy")
@@ -2757,7 +2805,7 @@ class WardenRemoteTUI(App[None]):
         else:
             triage_chips |= {"chip-approve", "chip-open-pr", "chip-reject"}
 
-        actions_chips = {"chip-detail", "chip-source", "chip-filter", "chip-help", "chip-quit"}
+        actions_chips = {"chip-detail", "chip-source", "chip-actions-sort", "chip-filter", "chip-help", "chip-quit"}
         act_rec = self._selected_record() if self._active_tab == "prs" else None
         if act_rec:
             ak = act_rec.get("_action_kind")
@@ -2806,6 +2854,9 @@ class WardenRemoteTUI(App[None]):
         }
         allowed = visible_by_tab.get(self._active_tab, set())
         for chip in self.query("#action-bar ActionChip"):
+            if chip.id == "chip-actions-sort":
+                chip.action_label = "Sort: Urgency" if self._actions_sort_mode == "urgency" else "Sort: Newest"
+                chip.refresh_theme(dark=self._dark_mode)
             if chip.id:
                 chip.display = chip.id in allowed
 
@@ -2817,6 +2868,8 @@ class WardenRemoteTUI(App[None]):
                 t.append("Dark" if not self._dark_mode else "Light", style=INV_MUTED)
                 chip.update(t)
             else:
+                if chip.id == "chip-actions-sort":
+                    chip.action_label = "Sort: Urgency" if self._actions_sort_mode == "urgency" else "Sort: Newest"
                 chip.refresh_theme(dark=self._dark_mode)
 
     def action_toggle_theme(self) -> None:
@@ -3780,9 +3833,15 @@ class WardenRemoteTUI(App[None]):
         )
 
     def _build_unified_action_rows(self) -> list[dict[str, Any]]:
-        """Merge containment orders, virtual patches, verified fixes (linked with PRs), and standalone PRs."""
-        sev_rank = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
-        rows_with_priority: list[tuple[tuple[int, int, str], dict[str, Any]]] = []
+        """Merge containment orders, virtual patches, verified fixes (linked with PRs), and standalone PRs.
+
+        Every row is assigned a visible urgency tier (`NOW`, `REVIEW`, `OPEN`, `DONE`) and latest
+        event timestamp (`_event_ts`). In default `urgency` mode, tiers render in order
+        `NOW → REVIEW → OPEN → DONE` and strictly newest-first within each tier (all resolved
+        `DONE` history shares one chronological timeline). In `newest` mode, all rows sort purely
+        newest-first while retaining their visible urgency badges.
+        """
+        rows_with_key: list[tuple[tuple[int, int, float], dict[str, Any]]] = []
 
         # Map PRs by included_fix_id / fix_id so fixes and their PRs render as ONE unified row
         pr_by_fix_id: dict[str, dict[str, Any]] = {}
@@ -3810,26 +3869,52 @@ class WardenRemoteTUI(App[None]):
         for o in self._action_orders:
             st = str(o.get("status") or "").upper()
             if st == "PENDING_APPROVAL":
-                prio = 0
+                urg_rank, sub_rank, urg_label = 0, 0, "NOW"
             elif st in {"DISPATCHED", "APPLIED", "RELEASE_PENDING"}:
-                prio = 1
+                urg_rank, sub_rank, urg_label = 0, 1, "NOW"
             else:
-                prio = 4
-            row_obj = {"_action_kind": "order", **o}
-            rows_with_priority.append(((prio, 0, str(o.get("created_at") or "")), row_obj))
+                urg_rank, sub_rank, urg_label = 3, 0, "DONE"
+            event_ts, event_ep = _latest_iso_ts(
+                o.get("updated_at"),
+                o.get("released_at"),
+                o.get("applied_at"),
+                o.get("dispatched_at"),
+                o.get("created_at"),
+            )
+            row_obj = {
+                "_action_kind": "order",
+                "_urgency_rank": urg_rank,
+                "_urgency_label": urg_label,
+                "_event_ts": event_ts,
+                **o,
+            }
+            rows_with_key.append(((urg_rank, sub_rank, event_ep), row_obj))
 
         # 2. Virtual patches (edge / Cilium L7 / Cloudflare WAF)
         for vp in self._action_virtual_patches:
             st = str(vp.get("status") or "").upper()
             if st == "PENDING_APPROVAL":
-                prio = 0
-            elif st in {"SHADOW", "ACTIVE_BLOCK"}:
-                prio = 1
+                urg_rank, sub_rank, urg_label = 0, 0, "NOW"
+            elif st == "ACTIVE_BLOCK":
+                urg_rank, sub_rank, urg_label = 0, 1, "NOW"
+            elif st == "SHADOW":
+                urg_rank, sub_rank, urg_label = 1, 0, "REVIEW"
             else:
-                prio = 4
-            sr = sev_rank.get(str(vp.get("severity") or "HIGH").upper(), 2)
-            row_obj = {"_action_kind": "virtual_patch", **vp}
-            rows_with_priority.append(((prio, sr, str(vp.get("created_at") or "")), row_obj))
+                urg_rank, sub_rank, urg_label = 3, 0, "DONE"
+            event_ts, event_ep = _latest_iso_ts(
+                vp.get("updated_at"),
+                vp.get("promoted_at"),
+                vp.get("shadow_started_at"),
+                vp.get("created_at"),
+            )
+            row_obj = {
+                "_action_kind": "virtual_patch",
+                "_urgency_rank": urg_rank,
+                "_urgency_label": urg_label,
+                "_event_ts": event_ts,
+                **vp,
+            }
+            rows_with_key.append(((urg_rank, sub_rank, event_ep), row_obj))
 
         # 3. Verified code / IaC patches (seamlessly merged with linked PR if opened)
         for fx in self._fixes:
@@ -3840,31 +3925,53 @@ class WardenRemoteTUI(App[None]):
             pr_st = str((linked_pr or {}).get("status") or "").upper() if isinstance(linked_pr, dict) else ""
             rev_st = str(fx.get("review_status") or "UNREVIEWED").upper()
             res_st = str(fx.get("resolution_status") or "OPEN").upper()
-            if pr_st in {"OPEN", "DRAFT"}:
-                prio = 3
-            elif pr_st == "MERGED" or res_st == "CLOSED" or rev_st == "REJECTED":
-                prio = 5
+            if pr_st in {"OPEN", "DRAFT"} or res_st == "PR_OPEN":
+                urg_rank, sub_rank, urg_label = 2, 0, "OPEN"
+            elif pr_st == "MERGED" or res_st in {"MERGED", "CLOSED"} or rev_st == "REJECTED":
+                urg_rank, sub_rank, urg_label = 3, 0, "DONE"
             else:
-                prio = 2
-            sr = sev_rank.get(str(fx.get("severity") or "MEDIUM").upper(), 2)
-            row_obj = {"_action_kind": "fix", **fx}
+                urg_rank, sub_rank, urg_label = 1, 0, "REVIEW"
+            event_ts, event_ep = _latest_iso_ts(
+                fx.get("updated_at"),
+                fx.get("created_at"),
+                (linked_pr or {}).get("updated_at") if isinstance(linked_pr, dict) else "",
+                (linked_pr or {}).get("created_at") if isinstance(linked_pr, dict) else "",
+            )
+            row_obj = {
+                "_action_kind": "fix",
+                "_urgency_rank": urg_rank,
+                "_urgency_label": urg_label,
+                "_event_ts": event_ts,
+                **fx,
+            }
             if isinstance(linked_pr, dict):
                 row_obj["pull_request"] = linked_pr
-            rows_with_priority.append(((prio, sr, str(fx.get("created_at") or "")), row_obj))
+            rows_with_key.append(((urg_rank, sub_rank, event_ep), row_obj))
 
         # 4. Standalone PRs not already linked to any fix row
         for pr in self._prs:
             if _pr_key(pr) in linked_pr_keys:
                 continue
             pr_st = str(pr.get("status") or "").upper()
-            prio = 3 if pr_st in {"OPEN", "DRAFT"} else 5
-            row_obj = {"_action_kind": "pr", **pr}
-            rows_with_priority.append(((prio, 2, str(pr.get("updated_at") or pr.get("created_at") or "")), row_obj))
+            if pr_st in {"OPEN", "DRAFT"}:
+                urg_rank, sub_rank, urg_label = 2, 0, "OPEN"
+            else:
+                urg_rank, sub_rank, urg_label = 3, 0, "DONE"
+            event_ts, event_ep = _latest_iso_ts(pr.get("updated_at"), pr.get("created_at"))
+            row_obj = {
+                "_action_kind": "pr",
+                "_urgency_rank": urg_rank,
+                "_urgency_label": urg_label,
+                "_event_ts": event_ts,
+                **pr,
+            }
+            rows_with_key.append(((urg_rank, sub_rank, event_ep), row_obj))
 
-        # Sort by urgency bucket ASC, severity ASC, newest created_at DESC (reverse timestamp via negation-free two-pass)
-        rows_with_priority.sort(key=lambda item: item[0][2], reverse=True)
-        rows_with_priority.sort(key=lambda item: (item[0][0], item[0][1]))
-        return [r for _k, r in rows_with_priority]
+        if self._actions_sort_mode == "newest":
+            rows_with_key.sort(key=lambda item: (-item[0][2], item[0][0], item[0][1]))
+        else:
+            rows_with_key.sort(key=lambda item: (item[0][0], item[0][1], -item[0][2]))
+        return [r for _k, r in rows_with_key]
 
     def _render_prs_table(self) -> None:
         selected_id, prev_row, prev_scroll_y, prev_scroll_x = self._capture_selection("prs")
@@ -3876,6 +3983,12 @@ class WardenRemoteTUI(App[None]):
 
         for row_obj in unified:
             ak = str(row_obj.get("_action_kind") or "")
+            urg_lbl = str(row_obj.get("_urgency_label") or "DONE")
+            urg_txt, urg_style = _format_action_urgency(urg_lbl, self._pal)
+            is_done = urg_lbl == "DONE"
+            muted = self._pal.ink_muted
+            row_ts = row_obj.get("_event_ts") or row_obj.get("updated_at") or row_obj.get("created_at")
+
             if ak == "order":
                 st = str(row_obj.get("status") or "-").upper()
                 if src_filter == "PATCHES & PRS":
@@ -3890,6 +4003,7 @@ class WardenRemoteTUI(App[None]):
                     or "-"
                 )
                 if not self._matches_filter(
+                    urg_lbl,
                     row_obj.get("id"),
                     row_obj.get("tier"),
                     st,
@@ -3902,14 +4016,16 @@ class WardenRemoteTUI(App[None]):
                 shown.append(row_obj)
                 if st == "PENDING_APPROVAL":
                     st_txt, st_style = "● Approve?", f"bold {self._pal.ochre}"
-                elif st in {"DISPATCHED", "RELEASE_PENDING"}:
-                    st_txt, st_style = f"◐ {st.replace('_', ' ').title()}", self._pal.ochre
+                elif st == "RELEASE_PENDING":
+                    st_txt, st_style = "◐ Releasing", self._pal.ochre
+                elif st == "DISPATCHED":
+                    st_txt, st_style = "◐ Dispatched", self._pal.ochre
                 elif st == "APPLIED":
                     st_txt, st_style = "■ Applied", f"bold {self._pal.clay}"
                 elif st in {"RELEASED", "EXPIRED", "CANCELLED"}:
-                    st_txt, st_style = f"✓ {st.title()}", self._pal.emerald
+                    st_txt, st_style = f"✓ {st.title()}", muted
                 else:
-                    st_txt, st_style = f"✗ {st.title()}", self._pal.clay
+                    st_txt, st_style = f"✗ {st.title()}", self._pal.clay if not is_done else muted
                 tier_lbl = (
                     str(row_obj.get("tier") or "contain")
                     .replace("tier1_", "K8s ")
@@ -3918,12 +4034,13 @@ class WardenRemoteTUI(App[None]):
                     .replace("control_plane", "Control")
                 )
                 tbl.add_row(
-                    _cell_text(tier_lbl, 12, style=f"bold {self._pal.ink}"),
-                    _cell_text(st_txt, 16, style=st_style),
-                    _cell_text(str(row_obj.get("action") or "-"), 28),
-                    _cell_text(target_lbl, 24),
-                    _cell_text(why_lbl, 32, style=self._pal.ink_muted),
-                    _cell_text(relative_time(row_obj.get("created_at")), 9, style=self._pal.ink_muted),
+                    _cell_text(urg_txt, 9, style=urg_style),
+                    _cell_text(tier_lbl, 11, style=muted if is_done else f"bold {self._pal.ink}"),
+                    _cell_text(st_txt, 15, style=st_style),
+                    _cell_text(str(row_obj.get("action") or "-"), 26, style=muted if is_done else ""),
+                    _cell_text(target_lbl, 22, style=muted if is_done else ""),
+                    _cell_text(why_lbl, 29, style=muted),
+                    _cell_text(relative_time(row_ts), 9, style=muted),
                 )
             elif ak == "virtual_patch":
                 st = str(row_obj.get("status") or "-").upper()
@@ -3939,6 +4056,7 @@ class WardenRemoteTUI(App[None]):
                 )
                 why_lbl = str(row_obj.get("why_necessary") or row_obj.get("summary") or row_obj.get("title") or "-")
                 if not self._matches_filter(
+                    urg_lbl,
                     row_obj.get("id"),
                     "virtual_patch",
                     st,
@@ -3956,14 +4074,15 @@ class WardenRemoteTUI(App[None]):
                 elif st == "ACTIVE_BLOCK":
                     st_txt, st_style = "■ Blocking", f"bold {self._pal.clay}"
                 else:
-                    st_txt, st_style = f"✓ {st.replace('_', ' ').title()}", self._pal.emerald
+                    st_txt, st_style = f"✓ {st.replace('_', ' ').title()}", muted
                 tbl.add_row(
-                    _cell_text("Virt Patch", 12, style=f"bold {self._pal.ochre}"),
-                    _cell_text(st_txt, 16, style=st_style),
-                    _cell_text(str(row_obj.get("title") or row_obj.get("rule_id") or "-"), 28),
-                    _cell_text(target_lbl, 24),
-                    _cell_text(why_lbl, 32, style=self._pal.ink_muted),
-                    _cell_text(relative_time(row_obj.get("created_at")), 9, style=self._pal.ink_muted),
+                    _cell_text(urg_txt, 9, style=urg_style),
+                    _cell_text("Virt Patch", 11, style=muted if is_done else f"bold {self._pal.ochre}"),
+                    _cell_text(st_txt, 15, style=st_style),
+                    _cell_text(str(row_obj.get("title") or row_obj.get("rule_id") or "-"), 26, style=muted if is_done else ""),
+                    _cell_text(target_lbl, 22, style=muted if is_done else ""),
+                    _cell_text(why_lbl, 29, style=muted),
+                    _cell_text(relative_time(row_ts), 9, style=muted),
                 )
             elif ak == "fix":
                 if src_filter == "CONTAINMENT":
@@ -3989,6 +4108,7 @@ class WardenRemoteTUI(App[None]):
                     or "-"
                 )
                 if not self._matches_filter(
+                    urg_lbl,
                     row_obj.get("id"),
                     row_obj.get("severity"),
                     row_obj.get("validation_status"),
@@ -4011,9 +4131,9 @@ class WardenRemoteTUI(App[None]):
                     pr_num = pr_obj.get("pr_number", "-") if pr_obj else "-"
                     st_txt, st_style = f"✓ Merged #{pr_num}", self._pal.emerald
                 elif rev_st == "REJECTED":
-                    st_txt, st_style = "✗ Rejected", self._pal.ink_muted
+                    st_txt, st_style = "✗ Rejected", muted
                 elif res_st == "CLOSED":
-                    st_txt, st_style = "✓ Closed", self._pal.ink_muted
+                    st_txt, st_style = "✓ Closed", muted
                 elif rev_st == "APPROVED":
                     st_txt, st_style = "● Ready for PR", f"bold {self._pal.emerald}"
                 elif val_st in {"PENDING", "DIFF_APPLIES"}:
@@ -4023,15 +4143,21 @@ class WardenRemoteTUI(App[None]):
                 else:
                     st_txt, st_style = "● Approve?", f"bold {self._pal.ochre}"
                 sev_u = str(row_obj.get("severity") or "").upper()
-                type_lbl = f"Patch {sev_u[:4]}" if sev_u else "Code Patch"
-                type_style = self._pal.clay if sev_u == "CRITICAL" else (self._pal.ochre if sev_u == "HIGH" else self._pal.emerald)
+                sev_short = "MED" if sev_u == "MEDIUM" else sev_u[:4]
+                type_lbl = f"Patch {sev_short}" if sev_short else "Code Patch"
+                type_style = (
+                    muted
+                    if is_done
+                    else (self._pal.clay if sev_u == "CRITICAL" else (self._pal.ochre if sev_u == "HIGH" else self._pal.emerald))
+                )
                 tbl.add_row(
-                    _cell_text(type_lbl, 12, style=type_style),
-                    _cell_text(st_txt, 16, style=st_style),
-                    _cell_text(str(row_obj.get("title") or "-"), 28),
-                    _cell_text(slug, 24),
-                    _cell_text(why_lbl, 32, style=self._pal.ink_muted),
-                    _cell_text(relative_time(row_obj.get("created_at")), 9, style=self._pal.ink_muted),
+                    _cell_text(urg_txt, 9, style=urg_style),
+                    _cell_text(type_lbl, 11, style=type_style),
+                    _cell_text(st_txt, 15, style=st_style),
+                    _cell_text(str(row_obj.get("title") or "-"), 26, style=muted if is_done else ""),
+                    _cell_text(slug, 22, style=muted if is_done else ""),
+                    _cell_text(why_lbl, 29, style=muted),
+                    _cell_text(relative_time(row_ts), 9, style=muted),
                 )
             else:
                 if src_filter in {"CONTAINMENT", "NEEDS APPROVAL"}:
@@ -4044,6 +4170,7 @@ class WardenRemoteTUI(App[None]):
                     or "-"
                 )
                 if not self._matches_filter(
+                    urg_lbl,
                     row_obj.get("pr_number"),
                     slug,
                     row_obj.get("branch_name"),
@@ -4054,14 +4181,15 @@ class WardenRemoteTUI(App[None]):
                     continue
                 shown.append(row_obj)
                 st = str(row_obj.get("status") or "-")
-                st_style = self._pal.emerald if st.lower() in {"open", "merged"} else self._pal.ink_muted
+                st_style = self._pal.emerald if st.lower() in {"open", "merged"} else muted
                 tbl.add_row(
-                    _cell_text("GitHub PR", 12, style=self._pal.emerald),
-                    _cell_text(st.upper(), 16, style=st_style),
-                    _cell_text(f"PR #{row_obj.get('pr_number', '-')} {row_obj.get('branch_name') or ''}", 28),
-                    _cell_text(slug, 24),
-                    _cell_text(why_lbl, 32, style=self._pal.ink_muted),
-                    _cell_text(relative_time(row_obj.get("updated_at") or row_obj.get("created_at")), 9, style=self._pal.ink_muted),
+                    _cell_text(urg_txt, 9, style=urg_style),
+                    _cell_text("GitHub PR", 11, style=muted if is_done else self._pal.emerald),
+                    _cell_text(st.upper(), 15, style=st_style),
+                    _cell_text(f"PR #{row_obj.get('pr_number', '-')} {row_obj.get('branch_name') or ''}", 26, style=muted if is_done else ""),
+                    _cell_text(slug, 22, style=muted if is_done else ""),
+                    _cell_text(why_lbl, 29, style=muted),
+                    _cell_text(relative_time(row_ts), 9, style=muted),
                 )
 
         self._restore_selection(
@@ -4279,39 +4407,23 @@ class WardenRemoteTUI(App[None]):
             t.append("○ ", style=pal.ink_muted)
             t.append(f"{max(0, len(self._repos) - auto_pr_n)} read-only", style=pal.ink_muted)
         else:
-            pend_ord = sum(
-                1 for o in self._action_orders if str(o.get("status") or "").upper() == "PENDING_APPROVAL"
-            ) + sum(
-                1 for vp in self._action_virtual_patches if str(vp.get("status") or "").upper() == "PENDING_APPROVAL"
-            )
-            act_n = sum(
-                1
-                for o in self._action_orders
-                if str(o.get("status") or "").upper() in {"DISPATCHED", "APPLIED", "RELEASE_PENDING"}
-            ) + sum(
-                1 for vp in self._action_virtual_patches if str(vp.get("status") or "").upper() in {"SHADOW", "ACTIVE_BLOCK"}
-            )
-            open_patches = sum(
-                1
-                for fx in self._fixes
-                if str(fx.get("resolution_status") or "OPEN").upper() == "OPEN"
-                and str(fx.get("review_status") or "").upper() != "REJECTED"
-            )
-            open_n = sum(1 for p in self._prs if str(p.get("status") or "").lower() in {"open", "draft"})
-            total_actions = len(self._build_unified_action_rows())
-            t.append(f"{total_actions} action(s)", style=f"bold {pal.ink}")
+            unified_actions = self._build_unified_action_rows()
+            now_n = sum(1 for r in unified_actions if r.get("_urgency_label") == "NOW")
+            review_n = sum(1 for r in unified_actions if r.get("_urgency_label") == "REVIEW")
+            open_n = sum(1 for r in unified_actions if r.get("_urgency_label") == "OPEN")
+            done_n = sum(1 for r in unified_actions if r.get("_urgency_label") == "DONE")
+            t.append(f"{len(unified_actions)} action(s)", style=f"bold {pal.ink}")
             t.append("   ·   ", style=pal.ink_faint)
-            t.append("● ", style=pal.ochre)
-            t.append(f"{pend_ord} pending approval", style=f"bold {pal.ochre}" if pend_ord else pal.ink_muted)
+            t.append("▲ ", style=pal.clay if now_n else pal.ink_muted)
+            t.append(f"{now_n} now", style=f"bold {pal.clay}" if now_n else pal.ink_muted)
             t.append("   ", style=pal.ink_faint)
-            t.append("■ ", style=pal.clay)
-            t.append(f"{act_n} active contain/v-patch", style=pal.clay if act_n else pal.ink_muted)
+            t.append("● ", style=pal.ochre if review_n else pal.ink_muted)
+            t.append(f"{review_n} review", style=f"bold {pal.ochre}" if review_n else pal.ink_muted)
+            t.append("   ", style=pal.ink_faint)
+            t.append("○ ", style=pal.emerald if open_n else pal.ink_muted)
+            t.append(f"{open_n} open", style=pal.emerald if open_n else pal.ink_muted)
             t.append("   ·   ", style=pal.ink_faint)
-            t.append("○ ", style=pal.emerald)
-            t.append(f"{open_patches} patch(es)", style=pal.emerald if open_patches else pal.ink_muted)
-            t.append("   ", style=pal.ink_faint)
-            t.append("● ", style=pal.emerald)
-            t.append(f"{open_n} open PR(s)", style=pal.emerald if open_n else pal.ink_muted)
+            t.append(f"· {done_n} done", style=pal.ink_muted)
 
         if self._filter_query.strip():
             t.append("  ·  ", style=pal.ink_faint)
@@ -4350,10 +4462,11 @@ class WardenRemoteTUI(App[None]):
                 )
                 triage_sub = f"{triage_sub} · page {page_no}/{total_pages} ([ / ])"
         has_more_pages = self._has_triage_pagination() and self._triage_source_filter != "GLOBAL INTEL"
+        sort_lbl = "urgency ↓ then newest (s)" if self._actions_sort_mode == "urgency" else "newest ↓ (s)"
         actions_sub = (
-            f"filter: {self._actions_source_filter} (g cycle) · containment, virtual patches, code patches & PRs"
+            f"filter: {self._actions_source_filter} (g) · sort: {sort_lbl} · containment, virtual patches, patches & PRs"
             if self._actions_source_filter
-            else "containment · virtual patches · verified patches & PRs (F4 approve · F5 PR · F6 release/reject · g filter)"
+            else f"sort: {sort_lbl} · F4 approve · F5 PR · F6 release/reject · g filter"
         )
         titles = {
             "repos": ("■ Connected repositories", ws_sub),
@@ -5671,6 +5784,26 @@ class WardenRemoteTUI(App[None]):
 
         body.append(json.dumps(rec, indent=2), style=pal.ink)
         return f"Detail · {tab.title()}", str(rec.get("id") or rec.get("pr_number") or ""), body
+
+    def action_scan_or_sort(self) -> None:
+        if self._active_tab == "prs":
+            self.action_toggle_actions_sort()
+            return
+        self.action_scan_selected()
+
+    def action_toggle_actions_sort(self) -> None:
+        if self._active_tab != "prs":
+            return
+        self._actions_sort_mode = "newest" if self._actions_sort_mode == "urgency" else "urgency"
+        self._render_prs_table()
+        self._sync_action_bar_for_tab()
+        self._render_summary_ribbon()
+        self._update_table_chrome()
+        self._render_detail_panes()
+        if self._actions_sort_mode == "newest":
+            self._set_toast("● Actions sort: NEWEST FIRST (chronological timeline)")
+        else:
+            self._set_toast("● Actions sort: URGENCY (NOW → REVIEW → OPEN → DONE, newest first)")
 
     def action_scan_selected(self) -> None:
         if self._active_tab == "triage":
